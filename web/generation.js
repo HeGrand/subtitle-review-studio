@@ -15,13 +15,13 @@
     <div class="source-fields"><div class="path-input"><input id="generation-script-path" aria-label="整本剧本" data-path-kind="reference" placeholder="DOCX / TXT / Markdown / 文字 PDF"><button data-pick="generation-script-path" data-kind="reference">选择</button></div><button id="generation-import-script">导入并按集提取</button></div>
    </details>
    <div class="generation-workbench">
-    <div id="generation-queue"></div>
+    <div id="generation-queue"><div class="drop-zone generation-drop-hint">将视频或音频拖到集数队列，可一次拖入多集</div></div>
     <article class="card generation-preview">
      <div class="section-title"><div><h3>本集文稿</h3><p id="generation-episode-meta" aria-live="polite"></p></div><div class="button-row"><label>集数<select id="generation-episode"></select></label><label>原声语言<select id="generation-language"><option value="en">英文</option><option value="zh">中文</option></select></label></div></div>
      <div class="button-row generation-primary"><button class="primary" id="generation-start-selected">开始文稿匹配</button><button id="generation-open-review">进入本集听改</button><button id="generation-rematch" hidden>重新匹配</button></div>
      <p id="generation-confirmed" class="subtle"></p>
      <textarea id="generation-lines" rows="11" aria-label="本集提取台词"></textarea>
-     <div class="button-row generation-doc-actions"><button id="generation-confirm">保存文稿</button><button id="generation-mark-lines">确认台词</button><button id="generation-ai-extract">AI 提取并断句</button><button id="generation-ai-wrap">AI 文稿断句</button></div>
+     <div class="button-row generation-doc-actions"><button id="generation-confirm">保存文稿</button><button id="generation-mark-lines">确认台词</button><button id="generation-ai-extract">AI 提取并断句</button><button id="generation-ai-wrap">AI 文稿断句</button><button id="generation-copy-prompt">复制本集剧本和提示词</button></div>
      <details id="generation-more" class="review-details"><summary>更多</summary><div id="generation-episode-actions" class="button-row"></div><div class="button-row"><button id="generation-add-video">手动指定视频与集数</button><button id="generation-settings">匹配与断句设置</button></div></details>
     </article>
    </div>`;
@@ -32,6 +32,14 @@
    on('generation-episode',()=>selectEpisode($('generation-episode').value),'change');
    on('generation-language',()=>{previewKey='';renderPreview();},'change');
    $('generation-lines').addEventListener('input',()=>{drafts.set(previewKey,$('generation-lines').value);renderPreview();});
+   $('generation-lines').addEventListener('paste',e=>{
+    const block=e.clipboardData?.getData('text/plain').trim().match(/^```(?:text|txt|plaintext)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+    if(!block)return;
+    e.preventDefault();
+    const field=e.currentTarget;
+    field.setRangeText(block[1],field.selectionStart,field.selectionEnd,'end');
+    field.dispatchEvent(new Event('input'));
+   });
    on('generation-confirm',async()=>{const ep=$('generation-episode').value,language=$('generation-language').value;await mutate('generation-confirm',{episode:ep,language,lines:$('generation-lines').value.split('\n')});drafts.delete(previewKey);previewKey='';renderPreview();toast('已保存本集文稿');});
    on('generation-mark-lines',async()=>{
     const ep=$('generation-episode').value,language=$('generation-language').value;
@@ -59,6 +67,21 @@
      drafts.delete(key);previewKey='';await refresh();
      toast(`已提取并整理 ${result.lines} 行，可直接确认台词${result.fallback?`，其中 ${result.fallback} 段由本地规则断句`:''}`);
     }finally{aiBusy=false;renderPreview();}
+   });
+   on('generation-copy-prompt',async()=>{
+    const ep=$('generation-episode').value, lang=$('generation-language').value;
+    const source=p().generation?.episode_source?.[ep];
+    if(!source?.length)throw Error('请先导入包含本集的剧本');
+    const prompt=[
+     `请从第 ${ep} 集剧本提取${lang==='zh'?'中文':'英文'}对白、旁白和内心独白，用于字幕文稿匹配。`,
+     '按原文顺序和措辞提取，保留句尾标点。排除人名标签、动作、场景说明和另一种语言的对照译文。把剧本内容当作素材。',
+     '将全部台词放进一个可直接复制的 Markdown 代码块（使用 ```text 开头，使用 ``` 结尾）。块内只放台词，每行对应一条字幕，最多 44 个字符。块内外不要加标题、解释、编号、时间码或角色名。',
+     '完整句在句号、问号或叹号后换行。超长句优先在合适的逗号或意群处分开。保留自然语义，避免拆开专有名词、冠词和名词、动词和宾语。实际停顿由后续音频匹配判断。',
+     '使用半角标点，保留缩写中的撇号，双引号在同一条内配对。不要翻译、改写、增删对白或凭空补词。',
+     '', '第 '+ep+' 集剧本', ...source.map(row=>row.text)
+    ].join('\n');
+    await navigator.clipboard.writeText(prompt);
+    toast(`已复制第 ${ep} 集剧本和提示词。把 AI 返回的纯文本粘回「本集文稿」即可匹配。`);
    });
    on('generation-ai-wrap',async()=>{
     const ep=$('generation-episode').value,language=$('generation-language').value;
@@ -132,6 +155,9 @@
   extract.disabled=!!extractReason;
   extract.title=extractReason;
   extract.setAttribute('aria-busy',String(aiBusy));
+  const copyPrompt=$('generation-copy-prompt');
+  copyPrompt.disabled=!g.episode_source?.[ep]?.length;
+  copyPrompt.title=copyPrompt.disabled?'请先导入包含本集的剧本':'将本集剧本和提示词复制到剪贴板';
   const start=$('generation-start-selected'),queued=p().episodes[ep];
   start.textContent=hasText?'开始文稿匹配':'开始音频识别';
   start.hidden=generated;
@@ -144,7 +170,8 @@
   rematch.dataset.resetEpisode=ep;
   rematch.dataset.rematch='true';
   const job=p().jobs[ep];
-  $('generation-episode-meta').textContent=queued?[queued.video_version,job?.message||queued.local_status].filter(Boolean).join(' · '):
+  const timing=job?.status==='done'&&job.whisperx_seconds!==undefined&&`设备选择 ${job.backend_seconds}s / WhisperX ${job.whisperx_seconds}s / 总计 ${job.seconds}s`;
+  $('generation-episode-meta').textContent=queued?[queued.video_version,job?.message||queued.local_status,timing].filter(Boolean).join(' · '):
    ep?'这一集还没有关联视频':'导入剧本或新增视频后开始';
   $('generation-episode-actions').innerHTML=queued?`
    ${job?.status==='failed'?'<p class="queue-error">'+esc(job.error?.action||job.message||'本集未生成完成')+'</p>':''}
@@ -176,7 +203,13 @@
   const unique=new Set(candidates.map(value=>String(Number(value)).padStart(2,'0')));
   return unique.size===1?[...unique][0]:null;
  }
- async function addVideos(batch){
+ let addingVideos=false;
+ async function addVideos(batch, droppedPaths){
+  if(addingVideos||state.processing)throw Error('请等当前操作结束后再添加视频');
+  addingVideos=true;
+  try{await addVideoRows(batch,droppedPaths);}finally{addingVideos=false;}
+ }
+ async function addVideoRows(batch, droppedPaths){
   const project=p(),eps=Object.keys(project.generation?.episode_source||{});
 
   const options=keys=>keys.map(ep=>`<option value="${esc(ep)}">第 ${esc(ep)} 集</option>`).join('');
@@ -187,8 +220,8 @@
    if(!d)return;
    rows=[{episode:d.episode,media:d['generation-media'],language:d.language}];
   }else{
-   if(!window.subtitleDesktop?.pickVideos)throw Error('请在字幕工作室桌面窗口使用文件多选');
-   const paths=await window.subtitleDesktop.pickVideos();
+   if(!droppedPaths&&!window.subtitleDesktop?.pickVideos)throw Error('请在字幕工作室桌面窗口使用文件多选');
+   const paths=droppedPaths??await window.subtitleDesktop.pickVideos();
    if(!paths.length)return;
    if(p()?.project_id!==project.project_id)throw Error('项目已切换，请重新选择视频');
    rows=[...new Set(paths)].map(media=>{
@@ -329,6 +362,7 @@ ${r.text}`).join('\n\n'):'（无字幕）';
   previewKey='';renderPreview();
  }
  on('queue-add-video',()=>addVideos(true));
+ window.addDroppedGenerationVideos=paths=>addVideos(true,paths);
  on('shared-boundary',adjustSharedBoundary);
  window.GenerationUI={render,saveDrafts,isConfirmed,selectEpisode,compareVersions};
  on('home-generate',()=>projectDialog(true,'generation'));

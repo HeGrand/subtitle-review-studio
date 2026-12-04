@@ -17,6 +17,7 @@ from .generation import cue_layout, strip_opening_ellipsis
 WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 CHECKPOINT = 'wav2vec2_fairseq_base_ls960_asr_ls960.pth'
 PORTABLE = APP_ROOT / '.runtime' / 'whisperx'
+CUDA_DEPS = PORTABLE / 'cuda-deps'
 
 
 def checkpoint_dir():
@@ -196,22 +197,22 @@ def match_lines(lines, primary, alternate, align, duration, settings):
 
 
 def run(args):
+    def progress(percent, message):
+        if args.status:
+            atomic_json(Path(args.status), {'progress': percent, 'message': message})
+
     os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
     if (PORTABLE / 'deps').is_dir():
         sys.path.insert(0, str(PORTABLE / 'deps'))
+    align_device = 'cuda' if args.cuda_alignment else 'cpu'
+    if align_device == 'cuda' and CUDA_DEPS.is_dir():
+        sys.path.insert(0, str(CUDA_DEPS))
     from .acceleration import prepare_gpu_libraries
-    prepare_gpu_libraries()
     import numpy as np
     import torch
+    if not args.recognition_input and args.device == 'cuda':
+        prepare_gpu_libraries()
     import whisperx
-    from faster_whisper.utils import download_model
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
-    from whisperx import asr as whisperx_asr
-
-    def vad(item):
-        options = VadOptions(threshold=.25, min_speech_duration_ms=80, min_silence_duration_ms=150,
-                             speech_pad_ms=180, max_speech_duration_s=28)
-        return get_speech_timestamps(item['waveform'].squeeze(0).numpy(), options)
 
     torch.set_num_threads(4)
     with wave.open(args.audio, 'rb') as stream:
@@ -219,32 +220,34 @@ def run(args):
             raise UserError('WhisperX 需要应用提取的 16 kHz 单声道音频。')
         audio = np.frombuffer(stream.readframes(stream.getnframes()), dtype='<i2').astype(np.float32) / 32768
     duration = len(audio) / 16000
-    path = args.model or download_model(args.download_model, cache_dir=args.cache)
-    # WhisperX 3.2 expects a Pyannote frontend; adapt the existing bundled Silero VAD instead.
-    whisperx_asr.merge_chunks = speech_chunks
-    asr = whisperx.load_model(path, args.device, compute_type='float16' if args.device == 'cuda' else 'int8',
-                              language='en', vad_model=vad, asr_options={'multilingual': False, 'hotwords': None})
-    heard = asr.transcribe(audio, batch_size=4, language='en')
-    model, metadata = whisperx.load_align_model('en', 'cpu', model_dir=str(checkpoint_dir()))
-    primary = timed_words(whisperx.align(heard['segments'], model, metadata, audio, 'cpu')['word_segments'])
+    if args.recognition_input:
+        recognition = read_json(args.recognition_input)
+    else:
+        recognition = recognize(args, audio, whisperx, progress)
+        if args.recognition_output:
+            atomic_json(Path(args.recognition_output), recognition)
 
-    # A second decode without VAD preserves cues that the batched pass skipped.
-    segments, _ = asr.model.transcribe(args.audio, language='en', beam_size=5, word_timestamps=True,
-                                      condition_on_previous_text=False, vad_filter=False)
-    alternate = [dict(word=w.word, start=w.start, end=w.end, score=w.probability)
-                 for segment in segments for w in segment.words or ()]
-    del asr
+    if align_device == 'cuda':
+        if not torch.cuda.is_available():
+            raise UserError('CUDA 对齐设备不可用。')
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    device_label = 'GPU' if align_device == 'cuda' else 'CPU'
+    progress(74, f'WhisperX 使用 {device_label} 校准识别词的时间')
+    model, metadata = whisperx.load_align_model('en', align_device, model_dir=str(checkpoint_dir()))
+    primary = timed_words(whisperx.align(recognition['segments'], model, metadata, audio, align_device)['word_segments'])
 
     def align(text, start, end):
-        return whisperx.align([dict(text=text, start=start, end=end)], model, metadata, audio, 'cpu')['word_segments']
+        return whisperx.align([dict(text=text, start=start, end=end)], model, metadata, audio, align_device)['word_segments']
 
+    progress(82, f'WhisperX 使用 {device_label} 匹配文稿并校准字幕边界')
     plan = read_json(args.plan)
-    rows, issues = match_lines(plan['lines'], primary, timed_words(alternate), align, duration, plan['settings'])
+    rows, issues = match_lines(plan['lines'], primary, timed_words(recognition['alternate']), align, duration, plan['settings'])
     if not rows:
         raise UserError('WhisperX 没有可靠对齐本集文稿，请检查集数、语言或素材。')
     # Retain the independent recognition for review. Raise unclaimed, confident
     # phrases outside the aligned and pending spans as separate listening items.
-    transcript = {'duration': duration, 'execution': {'device': args.device}, 'segments': [
+    transcript = {'duration': duration, 'execution': {'device': recognition['device'], 'alignment_device': align_device}, 'segments': [
         {'words': [dict(word=w['word'], start=w['start'], end=w['end'], probability=w.get('score', 0))
                    for w in primary]}]}
     spans = [(r['start_ms'] - 150, r['end_ms'] + 150) for r in rows + issues]
@@ -263,8 +266,39 @@ def run(args):
     atomic_json(Path(args.output), dict(rows=rows, issues=issues, transcript=transcript, unmatched=extras))
 
 
+def recognize(args, audio, whisperx, progress):
+    from faster_whisper.utils import download_model
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    from whisperx import asr as whisperx_asr
+
+    def vad(item):
+        options = VadOptions(threshold=.25, min_speech_duration_ms=80, min_silence_duration_ms=150,
+                             speech_pad_ms=180, max_speech_duration_s=28)
+        return get_speech_timestamps(item['waveform'].squeeze(0).numpy(), options)
+
+    progress(20, 'WhisperX 加载本地模型')
+    path = args.model or download_model(args.download_model, cache_dir=args.cache)
+    whisperx_asr.merge_chunks = speech_chunks
+    asr = whisperx.load_model(path, args.device, compute_type='float16' if args.device == 'cuda' else 'int8',
+                              language='en', vad_model=vad, asr_options={'multilingual': False, 'hotwords': None})
+    progress(32, 'WhisperX 首轮语音识别')
+    heard = asr.transcribe(audio, batch_size=4, language='en')
+    # A second decode without VAD preserves cues that the batched pass skipped.
+    progress(58, 'WhisperX 第二轮识别，补查漏听片段')
+    segments, _ = asr.model.transcribe(args.audio, language='en', beam_size=5, word_timestamps=True,
+                                      condition_on_previous_text=False, vad_filter=False)
+    alternate = [dict(word=w.word, start=w.start, end=w.end, score=w.probability)
+                 for segment in segments for w in segment.words or ()]
+    return {'device': args.device, 'segments': heard['segments'], 'alternate': alternate}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     for name in ('audio', 'model', 'download-model', 'cache', 'device', 'plan', 'output'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--status')
+    parser.add_argument('--cuda-alignment', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--recognition-input')
+    mode.add_argument('--recognition-output')
     run(parser.parse_args())

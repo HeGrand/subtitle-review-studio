@@ -7,7 +7,7 @@ import textwrap
 import uuid
 from pathlib import Path
 
-from .core import UserError, atomic_json, digest, fingerprint, now, stamp
+from .core import UserError, atomic_json, digest, episode_order, fingerprint, normalize_episode, now, stamp
 from .script_context import TOKEN, episode_number
 
 
@@ -66,9 +66,9 @@ def parse_script(text, path):
     ep, speaker, seen = None, '', set()
     for number, raw in enumerate(text.splitlines(), 1):
         value = raw.strip()
-        header = episode_number(value)
+        header = normalize_episode(episode_number(value))
         if header is not None:
-            ep, speaker, seen = f'{int(header):02}', '', set()
+            ep, speaker, seen = header, '', set()
             episodes.setdefault(ep, [])
             continue
         if not ep or not value:
@@ -126,7 +126,7 @@ def import_script(project, path):
         if confirmed and key in edited
     }
     project.commit('导入整本剧本并按集提取台词')
-    return {'episodes': sorted(parsed['episode_source']), 'lines': len(parsed['lines'])}
+    return {'episodes': sorted(parsed['episode_source'], key=episode_order), 'lines': len(parsed['lines'])}
 
 
 def has_generated(project, episode):
@@ -136,9 +136,9 @@ def has_generated(project, episode):
 
 def confirm_lines(project, episode, lang, texts):
     require_generation(project)
-    if not re.fullmatch(r'\d{1,6}', str(episode)) or int(episode) < 1:
-        raise UserError('请填写有效集数。')
-    ep = f'{int(episode):02}'
+    ep = normalize_episode(episode)
+    if not ep:
+        raise UserError('请填写有效集数，如 38 或 38A。')
     if lang not in ('en', 'zh') or not isinstance(texts, list):
         raise UserError('请选择语言并逐行填写台词。')
     if has_generated(project, ep):
@@ -189,9 +189,9 @@ def mark_lines(project, episode, lang, confirmed):
 
 def add_video(project, episode, media, lang):
     require_generation(project)
-    if lang not in ('en', 'zh') or not re.fullmatch(r'\d{1,6}', str(episode)) or int(episode) < 1:
+    key = normalize_episode(episode)
+    if lang not in ('en', 'zh') or not key:
         raise UserError('请选择有效集数和语言。')
-    key = f'{int(episode):02}'
     if key in project.data.get('excluded_episodes', {}):
         raise UserError('本集已移出队列，请从队列下方恢复本集。')
     if key in project.data['episodes']:
@@ -276,7 +276,7 @@ def episode_versions(project, episode):
     for record in reversed(project.data['history']):
         extra = record.get('extra', {})
         archive = extra.get('archive', '')
-        if extra.get('episode') != episode or not re.fullmatch(r'history/字幕重跑前-\d+-[a-f0-9]{32}\.json', archive):
+        if extra.get('episode') != episode or not re.fullmatch(r'history/字幕重跑前-\d+[A-Z]?-[a-f0-9]{32}\.json', archive):
             continue
         try:
             data = read_json(project.root / archive)
@@ -966,15 +966,20 @@ def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=
         if apply:
             row[field] = target
 
-    for row, target, needs_listen in onset_candidates(rows, speech_regions, lambda row: row):
-        record_timing(row, 'start_ms', target, '检测到人声起点，建议校准入点',
-                      not needs_listen and target - row['start_ms'] < 150)
+    if not local_alignment:
+        for row, target, needs_listen in onset_candidates(rows, speech_regions, lambda row: row):
+            record_timing(row, 'start_ms', target, '检测到人声起点，建议校准入点',
+                          not needs_listen and target - row['start_ms'] < 150)
     # Bridge a brief visual gap only when a single detected speech region
     # covers both edges. Keep the next subtitle's onset as the cut point.
     extra_ranges = [(round(fragment[0]['start'] * 1000), round(fragment[-1]['end'] * 1000))
                     for fragment in unmatched or ()]
+    extra_ranges.extend((item['start_ms'], item['end_ms']) for item in unmatched_script)
     for row, target in continuous_gaps(rows, speech_regions, extra_ranges):
-        record_timing(row, 'end_ms', target, '连续人声覆盖短空档，建议接上出点', target - row['end_ms'] < 150)
+        if local_alignment and target - row['end_ms'] < 150:
+            row['end_ms'] = target
+        else:
+            record_timing(row, 'end_ms', target, '连续人声覆盖短空档，建议接上出点', target - row['end_ms'] < 150)
     content = '\n'.join(f'{i}\n{stamp(r["start_ms"])} --> {stamp(r["end_ms"])}\n{r["text"]}\n' for i, r in enumerate(rows, 1))
     generation_id = ep.get('generation_id')
     filename = f'{episode}-{generation_id}.srt' if generation_id else f'{episode}.srt'

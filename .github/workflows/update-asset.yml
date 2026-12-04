@@ -5,7 +5,11 @@ on:
       tag:
         description: 'Existing published release tag'
         required: true
-        default: 'v0.2.0'
+        default: 'v1.0.1'
+      base_tag:
+        description: 'Published full-installation baseline with its update asset'
+        required: true
+        default: 'v1.0.0'
 permissions:
   contents: write
 jobs:
@@ -15,6 +19,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       RELEASE_TAG: ${{ inputs.tag }}
+      UPDATE_BASE_TAG: ${{ inputs.base_tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -28,14 +33,21 @@ jobs:
           node-version: '22'
       - shell: pwsh
         run: |
-          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid tag' }
-          npm ci --ignore-scripts --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { throw 'Desktop dependencies failed' }
-          python scripts/prepare_desktop.py
-          if ($LASTEXITCODE -ne 0) { throw 'Desktop runtime failed' }
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$' -or $env:UPDATE_BASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid tag' }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:RELEASE_TAG) { throw 'Release tag and application version differ' }
+          npm --prefix workbench ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Workbench dependencies failed' }
+          npm run build:workbench
+          if ($LASTEXITCODE -ne 0) { throw 'Workbench build failed' }
+          $baseAsset = "SubtitleReviewStudio-$env:UPDATE_BASE_TAG-update.zip"
+          $baseDirectory = Join-Path $env:RUNNER_TEMP 'studio-update-base'
+          gh release download $env:UPDATE_BASE_TAG --pattern $baseAsset --dir $baseDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'Base update asset not found' }
+          Expand-Archive -LiteralPath (Join-Path $baseDirectory $baseAsset) -DestinationPath $baseDirectory
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           $asset = "release-assets/SubtitleReviewStudio-$env:RELEASE_TAG-update.zip"
-          python scripts/package_update.py --output $asset
+          python scripts/package_update.py --base (Join-Path $baseDirectory portable.json) --output $asset
           if ($LASTEXITCODE -ne 0) { throw 'Update package failed' }
           gh release upload $env:RELEASE_TAG $asset "$asset.sha256.txt"
           if ($LASTEXITCODE -ne 0) { throw 'Update asset upload failed' }

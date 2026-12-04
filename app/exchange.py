@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from datetime import datetime
 
-from .core import UserError, atomic_json, read_json, digest, now, external_directory, inside, validate_row
+from .core import UserError, atomic_json, read_json, digest, episode_order, now, external_directory, inside, validate_row
 
 
 RULES = '''# AI审查规则
@@ -75,8 +75,8 @@ def package_zip(dest):
     return path
 
 
-def export_srt(project, folder, episodes=None, delivery=False):
-    episodes = episodes or sorted(project.data['episodes'])
+def export_srt(project, folder, episodes=None, delivery=False, *, join_short_gaps=False):
+    episodes = episodes or sorted(project.data['episodes'], key=episode_order)
     errors = project.validate_export(episodes, delivery)
     if errors:
         raise UserError('导出检查未通过：\n' + '\n'.join(errors[:60]))
@@ -87,14 +87,14 @@ def export_srt(project, folder, episodes=None, delivery=False):
         files = []
         for ep in episodes:
             target = dest / (ep + '.srt')
-            write_text(target, project.srt_text(ep)[0])
+            write_text(target, project.srt_text(ep, join_short_gaps=join_short_gaps)[0])
             files.append(str(target))
         project.data['exports'].append(export_record)
         project.save()
         return {'directory': str(dest), 'files': files, 'episodes': len(files)}
     mapping = {}
     for ep in episodes:
-        text, mapping[ep] = project.srt_text(ep)
+        text, mapping[ep] = project.srt_text(ep, join_short_gaps=join_short_gaps)
         write_text(dest / 'srt' / (ep + '.srt'), text)
     atomic_json(dest / '稳定ID与导出序号.json', mapping)
     from .review import category

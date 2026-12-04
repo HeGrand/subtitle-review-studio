@@ -11,6 +11,7 @@ import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from . import __version__
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 1
@@ -124,17 +125,27 @@ def parse_srt(path):
     return rows, warnings
 
 
+def normalize_episode(value):
+    match = re.fullmatch(r'(\d{1,6})([A-Za-z]?)', str(value).strip())
+    if not match or int(match[1]) < 1:
+        return None
+    return f'{int(match[1]):02}{match[2].upper()}'
+
+
+def episode_order(value):
+    match = re.fullmatch(r'(\d+)([A-Za-z]?)', value)
+    return (int(match[1]), match[2].upper()) if match else (float('inf'), value)
+
+
 def episode_key(name):
     stem = Path(name).stem
-    m = re.search(r'(?:episode|ep|第)\s*0*(\d+)', stem, re.I)
+    m = re.search(r'(?:episode|ep|第)\s*(\d+(?:[a-z](?![a-z0-9]))?)', stem, re.I)
     if not m:
-        numbers = re.findall(r'\d+', stem)
+        numbers = re.findall(r'\d+(?:[A-Za-z](?![A-Za-z0-9]))?', stem)
         if len(numbers) != 1:
             return None
-        number = int(numbers[0])
-    else:
-        number = int(m[1])
-    return f'{number:02}'
+        return normalize_episode(numbers[0])
+    return normalize_episode(m[1])
 
 
 def scan_pairs(media_dir='', srt_dir=''):
@@ -160,17 +171,21 @@ def scan_pairs(media_dir='', srt_dir=''):
         for kind, label in [('media', '音视频'), ('srt', '字幕')]:
             if len(g[kind]) != 1:
                 g['warnings'].append(('缺少' if not g[kind] else '多个版本，请手动选择') + label)
-    return {'pairs': sorted(groups.values(), key=lambda x: int(x['episode'])), 'unassigned': unassigned}
+    return {'pairs': sorted(groups.values(), key=lambda x: episode_order(x['episode'])), 'unassigned': unassigned}
 
 
-def validate_row(row, duration=None):
+def short_gap(end, next_start):
+    return 0 < next_start - end <= 250
+
+
+def validate_row(row, duration=None, *, allow_blank=False):
     errors = []
     if type(row.get('deleted')) is not bool:
         return ['删除标记必须为布尔值']
     if row.get('deleted'):
         return errors
     text = row.get('text')
-    if not isinstance(text, str) or not text.strip() or re.search(r'\n\s*\n', text):
+    if not isinstance(text, str) or (not allow_blank and not text.strip()) or re.search(r'\n\s*\n', text):
         errors.append('空字幕或字幕内含空白分段')
     if isinstance(text, str) and (MARKERS.search(text) or '人工审核' in text or '人工复核' in text):
         errors.append('字幕正文不能含审核标记')
@@ -268,15 +283,18 @@ class Project:
 
     def save(self):
         self.data['saved_at'] = now()
+        self.data['app_version'] = __version__
         dest = self.root / 'project.json'
         if dest.exists():
             # Previous complete state is retained independently from the atomic replacement.
             shutil.copy2(dest, self.root / 'history' / 'previous.json')
         atomic_json(dest, self.data)
 
-    def commit(self, label, before=None, extra=None):
+    def commit(self, label, before=None, extra=None, *, preserve_redo=False):
         self.data['revision'] += 1
         self.data['finished'] = False
+        if not preserve_redo:
+            self.data.pop('redo_stack', None)
         self.data['history'].append({'id': uuid.uuid4().hex, 'at': now(), 'label': label,
                                      'before': before or [], 'extra': extra or {}, 'undone': False})
         self.save()
@@ -289,7 +307,9 @@ class Project:
                        for k, v in self.data['episodes'].items()})
 
     def snapshot(self):
-        d = copy.deepcopy({k: v for k, v in self.data.items() if k not in ('history', 'ai_rounds')})
+        d = copy.deepcopy({k: v for k, v in self.data.items() if k not in ('history', 'ai_rounds', 'redo_stack')})
+        d['can_undo'] = self.undo_entry() is not None
+        d['can_redo'] = bool(self.data.get('redo_stack'))
         d['ai_rounds'] = copy.deepcopy([{k: v for k, v in r.items() if k != 'index'} for r in self.data['ai_rounds']])
         d['root'] = str(self.root)
         from .job_errors import explain_error
@@ -344,20 +364,29 @@ class Project:
                 if 'unreviewed_ids' in run:
                     run['unreviewed'] = sum(cid in eligible for cid in run['unreviewed_ids'])
         d['review_counts'] = counts
+        with_subtitle = {c.get('added_for_issue') for c in d['cues'] if not proposed(c)['deleted']}
+        for issue in d['issues']:
+            issue['in_scope'] = issue_in_scope(self.data, issue)
+            issue['pending_standalone'] = (issue['id'] not in with_subtitle and not issue.get('cue_id')
+                                           and issue['in_scope'] and issue_pending(issue))
         counts['standalone_candidates'] = len({i.get('triage',{}).get('group_id') or i['id'] for i in self.data['issues']
-                                               if not i.get('cue_id') and issue_in_scope(self.data,i) and issue_pending(i)})
+                                               if i['id'] not in with_subtitle and not i.get('cue_id')
+                                               and issue_in_scope(self.data,i) and issue_pending(i)})
         counts['outside_scope'] = sum(not i.get('cue_id') for i in self.data['issues'])
         counts['extra_tasks'] = sum(not t.get('resolved') and task_in_scope(self.data,t) for t in self.data.get('review_tasks', []))
+        d['delivery_checks'] = self.export_checks(delivery=True, review_data=review_data,
+                                                  categories={c['id']: c['category'] for c in d['cues']})
         return d
 
     def import_pairs(self, pairs):
         results = []
         for pair in pairs:
             key = str(pair['episode'])
-            if not re.fullmatch(r'\d{1,6}', key):
-                results.append({'episode': key, 'error': '集数必须为数字'})
+            normalized = normalize_episode(key)
+            if not normalized:
+                results.append({'episode': key, 'error': '集数须为正整数，可加一个英文字母，如 38A'})
                 continue
-            key = f'{int(key):02}'
+            key = normalized
             if key in self.data['episodes']:
                 results.append({'episode': key, 'error': '此集已存在；请用重新定位或建立新项目处理改版'})
                 continue
@@ -530,6 +559,23 @@ class Project:
                     cue.update(draft=row, status='pending')
                 elif cue.get('draft'):
                     cue['draft'] = None
+            elif action == 'apply-timing-suggestion':
+                field = values.get('field')
+                original, target = values.get('from'), values.get('to')
+                if (len(ids) != 1 or field not in ('start_ms', 'end_ms')
+                        or type(original) is not int or type(target) is not int):
+                    raise UserError('时间建议无效。')
+                suggestion = next((item for item in reversed(cue.get('time_adjustments', []))
+                                   if item.get('field') == field and item.get('from') == original
+                                   and item.get('to') == target and item.get('applied') is False), None)
+                if not suggestion or row[field] != original or row['deleted'] or cue.get('draft_time_error'):
+                    raise UserError('当前时间已变化，请核对后再应用建议。')
+                row[field] = target
+                duration = self.data['episodes'][cue['episode']]['duration_ms']
+                if (not 0 <= row['start_ms'] < row['end_ms'] or (duration and row['end_ms'] > duration + 20)):
+                    raise UserError('建议时间超出有效范围，请手动核对。')
+                suggestion['applied'] = True
+                cue.update(draft=row, status='pending')
             elif action == 'approve':
                 if cue.get('draft_time_error'):
                     raise UserError('草稿时间尚未修复：' + cue['draft_time_error'])
@@ -634,59 +680,301 @@ class Project:
         extra = {'review_tasks_before': tasks_before} if tasks_before != self.data.get('review_tasks', []) else {}
         if issues_before is not None:
             extra['issues_before'] = issues_before
-        self.commit(action, before, extra)
+        self.commit('应用字幕时间建议' if action == 'apply-timing-suggestion' else action, before, extra)
         if action == 'approve':
             return {'shifted': shifted}
 
-    def add_cue(self, episode, row, issue_id=None):
+    def save_issue_candidate(self, issue_id, values):
+        issue = next((item for item in self.data['issues'] if item['id'] == issue_id and not item.get('cue_id')
+                      and not item.get('resolved')), None)
+        if not issue:
+            raise UserError('此片段已处理或已移除，请重新选择。')
+        candidate = {key: str(values[key]) for key in ('text', 'start', 'end')}
+        if issue.get('candidate') == candidate:
+            return
+        issue['candidate'] = candidate
+        self.commit('保存候选台词')
+
+    def review_timing_item(self, cue_id, issue_id):
+        if bool(cue_id) == bool(issue_id):
+            raise UserError('请选择一个要调整时间的条目。')
+        cue = self.by_id().get(cue_id) if cue_id else None
+        issue = next((item for item in self.data['issues'] if item['id'] == issue_id and not item.get('cue_id')
+                      and not item.get('resolved')), None) if issue_id else None
+        if cue and not proposed(cue)['deleted'] and not cue.get('draft_time_error'):
+            row = proposed(cue)
+            old_start, old_end = row['start_ms'], row['end_ms']
+        elif issue:
+            candidate = issue.get('candidate')
+            old_start = parse_time(candidate['start']) if candidate else issue['start_ms']
+            old_end = parse_time(candidate['end']) if candidate else issue['end_ms']
+        else:
+            raise UserError('当前条目已变化，请重新选择。')
+        return cue, issue, old_start, old_end
+
+    def save_review_boundaries(self, cue, issue, start_ms, end_ms, label):
+        if cue:
+            before = [copy.deepcopy(cue)]
+            cue.update(draft={**proposed(cue), 'start_ms': start_ms, 'end_ms': end_ms}, status='pending')
+            self.commit(label, before)
+        else:
+            before = copy.deepcopy(self.data['issues'])
+            candidate = issue.get('candidate')
+            text = candidate['text'] if candidate else next((issue[key] for key in
+                    ('script_text', 'evidence_text', 'text', 'recognized') if issue.get(key)), '')
+            issue['candidate'] = {'text': text, 'start': stamp(start_ms), 'end': stamp(end_ms)}
+            self.commit(label, extra={'issues_before': before})
+
+    def avoid_review_overlap(self, *, cue_id=None, issue_id=None, start_ms, end_ms):
+        if type(start_ms) is not int or type(end_ms) is not int:
+            raise UserError('避让时间无效。')
+        cue, issue, old_start, old_end = self.review_timing_item(cue_id, issue_id)
+        if (not 0 <= old_start <= start_ms < end_ms <= old_end or end_ms - start_ms < 300
+                or (start_ms, end_ms) == (old_start, old_end)):
+            raise UserError('自动避让须保留至少 0.3 秒，请查看冲突字幕后手动调整。')
+        episode = (cue or issue)['episode']
+        duration = self.data['episodes'][episode]['duration_ms']
+        if duration and end_ms > duration + 20:
+            raise UserError('避让结果超出片长，请手动调整。')
+        for other in self.data['cues']:
+            if other['episode'] != episode or other['id'] == cue_id:
+                continue
+            if any(not row['deleted'] and start_ms < row['end_ms'] and end_ms > row['start_ms']
+                   for row in (accepted(other), proposed(other))):
+                raise UserError('仍与已有字幕重叠，请查看相邻字幕后调整。')
+        self.save_review_boundaries(cue, issue, start_ms, end_ms,
+                                    '自动避让字幕重叠' if cue else '自动避让未匹配片段重叠')
+
+    def join_review_boundary(self, *, cue_id=None, issue_id=None, neighbor_id, which, target):
+        if which not in ('start', 'end') or type(target) is not int or neighbor_id == cue_id:
+            raise UserError('衔接时间无效。')
+        cue, issue, old_start, old_end = self.review_timing_item(cue_id, issue_id)
+        episode = (cue or issue)['episode']
+        neighbor = self.by_id().get(neighbor_id)
+        if not neighbor or neighbor['episode'] != episode or proposed(neighbor)['deleted'] or neighbor.get('draft_time_error'):
+            raise UserError('相邻字幕已变化，请重新选择。')
+        neighbor_rows = [row for row in (accepted(neighbor), proposed(neighbor)) if not row['deleted']]
+        if which == 'start':
+            boundary = max(row['end_ms'] for row in neighbor_rows)
+            start, end = target, old_end
+            extra_start, extra_end = target, old_start
+            current = old_start
+        else:
+            boundary = min(row['start_ms'] for row in neighbor_rows)
+            start, end = old_start, target
+            extra_start, extra_end = old_end, target
+            current = old_end
+        duration = self.data['episodes'][episode]['duration_ms']
+        if target != boundary or target == current or start < 0 or end - start < 300 or (duration and end > duration + 20):
+            raise UserError('当前边界已变化、已贴齐，或无法保留至少 0.3 秒。')
+        if extra_end > extra_start:
+            for other in self.data['cues']:
+                if other['episode'] != episode or other['id'] == cue_id:
+                    continue
+                if any(not row['deleted'] and row['start_ms'] < extra_end and row['end_ms'] > extra_start
+                       for row in (accepted(other), proposed(other))):
+                    raise UserError('接上后会和其他字幕重叠，请先检查相邻时间。')
+        self.save_review_boundaries(cue, issue, start, end, '接上条出点' if which == 'start' else '接下条入点')
+
+    def trim_review_neighbor(self, *, neighbor_id, cue_id=None, issue_id=None):
+        if bool(cue_id) == bool(issue_id) or cue_id == neighbor_id:
+            raise UserError('请选择两个不同的条目。')
+        index = self.by_id()
+        cue = index.get(cue_id)
+        issue = next((item for item in self.data['issues'] if item['id'] == issue_id and not item.get('cue_id')
+                      and not item.get('resolved')), None) if issue_id else None
+        neighbor = index.get(neighbor_id)
+        current = cue or issue
+        if not current or not neighbor or neighbor['episode'] != current['episode'] or neighbor.get('draft_time_error'):
+            raise UserError('相邻字幕或当前条目已变化，请重新核对。')
+        if cue:
+            row = proposed(cue)
+            if cue.get('draft_time_error') or row['deleted']:
+                raise UserError('请先修复当前字幕的时间。')
+            start, end = row['start_ms'], row['end_ms']
+        else:
+            candidate = issue.get('candidate')
+            start = parse_time(candidate['start']) if candidate else issue['start_ms']
+            end = parse_time(candidate['end']) if candidate else issue['end_ms']
+        if start < 0 or end <= start:
+            raise UserError('当前条目的时间无效。')
+        changes = {}
+        field = None
+        for key in ('accepted', 'draft'):
+            row = neighbor.get(key)
+            if not row or row['deleted'] or row['start_ms'] >= end or row['end_ms'] <= start:
+                continue
+            next_field = 'end_ms' if row['start_ms'] < start else 'start_ms'
+            updated = {**row, next_field: start if next_field == 'end_ms' else end}
+            if updated['end_ms'] - updated['start_ms'] < 300 or (field and field != next_field):
+                raise UserError('无法从同一侧裁切并保留至少 0.3 秒，请查看相邻字幕后手动调整。')
+            field = next_field
+            changes[key] = updated
+        if not changes:
+            raise UserError('相邻字幕已经没有重叠。')
+        before = [copy.deepcopy(neighbor)]
+        neighbor.update(changes, status='pending', manual_hold=True, confirmed_at=None)
+        self.commit('裁切相邻字幕边界（待听改）', before)
+
+    def join_short_gaps(self, episode):
+        if episode not in self.data['episodes']:
+            raise UserError('请选择要处理的集数。')
+        cues = [cue for cue in self.data['cues'] if cue['episode'] == episode]
+        rows = sorted(((cue, proposed(cue)) for cue in cues if not proposed(cue)['deleted']),
+                      key=lambda item: (item[1]['start_ms'], item[0]['id']))
+        before = []
+        for (cue, left), (neighbor, right) in zip(rows, rows[1:]):
+            edge, target = left['end_ms'], right['start_ms']
+            if not short_gap(edge, target) or cue.get('draft_time_error') or neighbor.get('draft_time_error'):
+                continue
+            if any(not row['deleted'] and row['start_ms'] < target and row['end_ms'] > edge
+                   for other in cues if other is not cue
+                   for row in (accepted(other), proposed(other))):
+                continue
+            before.append(copy.deepcopy(cue))
+            cue['draft' if cue.get('draft') else 'accepted'] = dict(left, end_ms=target)
+        if before:
+            self.commit('贴合本集短空隙', before)
+        return len(before)
+
+    def add_gap_draft(self, episode, start, end):
+        if episode not in self.data['episodes']:
+            raise UserError('请选择要补字幕的集数。')
+        if type(start) is not int or type(end) is not int or start < 0 or end - start < 300:
+            raise UserError('新增字幕需要至少 0.3 秒的空白。')
+        from .review import issue_in_scope, issue_pending
+        cues = [cue for cue in self.data['cues'] if cue['episode'] == episode]
+        ranges = [(row['start_ms'], row['end_ms']) for cue in cues
+                  for row in (accepted(cue), proposed(cue)) if not row['deleted']]
+        if not any(b <= start for _, b in ranges) or not any(a >= end for a, _ in ranges):
+            raise UserError('请在两条已有字幕之间补写。')
+        covered = {cue.get('added_for_issue') for cue in cues if not proposed(cue)['deleted']}
+        for issue in self.data['issues']:
+            if (issue['episode'] == episode and not issue.get('cue_id') and issue['id'] not in covered
+                    and issue_in_scope(self.data, issue) and issue_pending(issue)):
+                left, right = issue.get('start_ms', 0), issue.get('end_ms', 0)
+                candidate = issue.get('candidate')
+                if candidate:
+                    try:
+                        edited_left, edited_right = parse_time(candidate['start']), parse_time(candidate['end'])
+                    except UserError:
+                        pass
+                    else:
+                        if edited_left < edited_right:
+                            left, right = edited_left, edited_right
+                ranges.append((left, right))
+        if any(a < end and b > start and b > a for a, b in ranges):
+            raise UserError('这段空白已有字幕或待试听片段，请重新选择。')
+        return self.add_cue(episode, {'text': '', 'start_ms': start, 'end_ms': end}, empty_gap=True)
+
+    def add_cue(self, episode, row, issue_id=None, approve=False, *, empty_gap=False):
         if episode not in self.data['episodes']:
             raise UserError('请先选择已导入的集数。')
         row = {k: row[k] for k in ('text', 'start_ms', 'end_ms')}
         row['deleted'] = False
-        errs = validate_row(row, self.data['episodes'][episode]['duration_ms'])
+        errs = validate_row(row, self.data['episodes'][episode]['duration_ms'], allow_blank=empty_gap)
         if errs:
             raise UserError('；'.join(errs))
+        if type(approve) is not bool or (approve and not issue_id):
+            raise UserError('请选择要采纳的未匹配片段。')
         cid = uuid.uuid4().hex
         base = dict(row, deleted=True)
         cue = {'id': cid, 'episode': episode, 'source_number': None, 'original': copy.deepcopy(base),
                'accepted': base, 'draft': row, 'status': 'pending', 'note': '', 'opinions': [], 'confirmed_at': None}
+        issue = None
         if issue_id:
-            if not any(i['id'] == issue_id and i['episode'] == episode and not i.get('cue_id') for i in self.data['issues']):
+            issue = next((i for i in self.data['issues'] if i['id'] == issue_id and i['episode'] == episode
+                          and not i.get('cue_id') and not i.get('resolved')), None)
+            if not issue:
                 raise UserError('找不到对应的未匹配片段。')
+            if any(c.get('added_for_issue') == issue_id and not proposed(c)['deleted'] for c in self.data['cues']):
+                raise UserError('这个片段已有补写字幕，请在听改中确认它。')
             cue['added_for_issue'] = issue_id
+        extra = {'added': [cid]}
+        if approve:
+            for existing in self.data['cues']:
+                if existing['episode'] != episode:
+                    continue
+                if any(not other['deleted'] and row['start_ms'] < other['end_ms'] and other['start_ms'] < row['end_ms']
+                       for other in (accepted(existing), proposed(existing))):
+                    raise UserError('候选时间与本集已有字幕重叠，请调整边界后再采纳。')
+            extra['issues_before'] = copy.deepcopy(self.data['issues'])
+            issue.update(resolved=True, resolution='已采纳为字幕')
+            cue.update(accepted=row, draft=None, status='approved', confirmed_at=now())
         self.data['cues'].append(cue)
-        self.commit('补字幕（待确认）', extra={'added': [cid]})
+        self.commit('采纳未匹配片段为字幕' if approve else '补字幕（待确认）', extra=extra)
         return cid
 
-    def undo(self):
+    def undo_entry(self, explain=False):
         for h in reversed(self.data['history']):
             if h['label'] in ('清空本集字幕并保留旧版本', '恢复本集字幕版本'):
-                raise UserError('不能跨越整集重跑撤销，旧版本已保存在项目的 history 文件夹。')
+                if explain:
+                    raise UserError('不能跨越整集重跑撤销，旧版本已保存在项目的 history 文件夹。')
+                return None
             if h['label'] in ('从本轮移出集数', '恢复移出集数'):
-                raise UserError('集数范围已调整；请使用素材页的恢复入口。此前人工记录仍保留，不能跨越范围调整撤销。')
+                if explain:
+                    raise UserError('集数范围已调整；请使用素材页的恢复入口。此前人工记录仍保留，不能跨越范围调整撤销。')
+                return None
             if not h['undone'] and (h['before'] or h.get('extra', {}).get('added')
                                     or any(key in h.get('extra', {}) for key in
                                            ('issues_before', 'review_tasks_before', 'api_review_run_before'))):
-                index = self.by_id()
-                for old in h['before']:
-                    index[old['id']].clear()
-                    index[old['id']].update(copy.deepcopy(old))
-                added = h.get('extra', {}).get('added', [])
-                self.data['cues'] = [c for c in self.data['cues'] if c['id'] not in added]
-                if 'review_tasks_before' in h.get('extra',{}):
-                    self.data['review_tasks'] = copy.deepcopy(h['extra']['review_tasks_before'])
-                if 'issues_before' in h.get('extra',{}):
-                    self.data['issues'] = copy.deepcopy(h['extra']['issues_before'])
-                if run := h.get('extra', {}).get('api_review_run_before'):
-                    runs = self.data.setdefault('api_review_runs', {})
-                    if run['value']:
-                        runs[run['episode']] = copy.deepcopy(run['value'])
-                    else:
-                        runs.pop(run['episode'], None)
-                h['undone'] = True
-                self.commit('撤销：' + h['label'])
-                return
-        raise UserError('没有可撤销的人工操作。')
+                return h
+        return None
+
+    def undo(self):
+        entry = self.undo_entry(explain=True)
+        if entry is None:
+            raise UserError('没有可撤销的人工操作。')
+        extra = entry.get('extra', {})
+        added = set(extra.get('added', []))
+        edited = {cue['id'] for cue in entry['before']}
+        frame = {'id': entry['id'], 'cues': [[i, copy.deepcopy(cue)] for i, cue in enumerate(self.data['cues'])
+                                            if cue['id'] in edited | added]}
+        for key in ('issues', 'review_tasks'):
+            if key + '_before' in extra:
+                frame[key] = copy.deepcopy(self.data.get(key, []))
+                self.data[key] = copy.deepcopy(extra[key + '_before'])
+        if run := extra.get('api_review_run_before'):
+            runs = self.data.setdefault('api_review_runs', {})
+            episode = run['episode']
+            frame['api_review_run'] = {'episode': episode, 'value': copy.deepcopy(runs.get(episode))}
+            if run['value']:
+                runs[episode] = copy.deepcopy(run['value'])
+            else:
+                runs.pop(episode, None)
+        index = self.by_id()
+        for old in entry['before']:
+            index[old['id']].clear()
+            index[old['id']].update(copy.deepcopy(old))
+        self.data['cues'] = [cue for cue in self.data['cues'] if cue['id'] not in added]
+        entry['undone'] = True
+        self.data.setdefault('redo_stack', []).append(frame)
+        self.commit('撤销：' + entry['label'], preserve_redo=True)
+
+    def redo(self):
+        stack = self.data.get('redo_stack', [])
+        if not stack:
+            raise UserError('没有可重做的人工操作。')
+        frame = stack.pop()
+        entry = next(h for h in reversed(self.data['history']) if h['id'] == frame['id'])
+        index = self.by_id()
+        for position, cue in frame['cues']:
+            if cue['id'] in index:
+                index[cue['id']].clear()
+                index[cue['id']].update(cue)
+            else:
+                self.data['cues'].insert(position, cue)
+        for key in ('issues', 'review_tasks'):
+            if key in frame:
+                self.data[key] = frame[key]
+        if run := frame.get('api_review_run'):
+            runs = self.data.setdefault('api_review_runs', {})
+            if run['value'] is None:
+                runs.pop(run['episode'], None)
+            else:
+                runs[run['episode']] = run['value']
+        entry['undone'] = False
+        self.commit('重做：' + entry['label'], preserve_redo=True)
 
     def apply_certain_opinions(self, ids):
         from .review import safe_correction
@@ -797,44 +1085,73 @@ class Project:
         raise UserError('该项目已导入旧进度。为保护新修订，请在新的空项目中导入另一份旧进度后核对。')
 
     def validate_export(self, episodes=None, delivery=False):
+        return [item['message'] for item in self.export_checks(episodes, delivery)]
+
+    def export_checks(self, episodes=None, delivery=False, *, review_data=None, categories=None):
         from .review import category, issue_pending, issue_in_scope, task_in_scope
         from .terminology import context
         from .generation import SUBTITLE_PUNCTUATION
         import unicodedata
-        review_data,_=context(self)
+        if delivery and review_data is None:
+            review_data, _ = context(self)
         wanted = set(episodes or self.data['episodes'])
         errors = []
+        def add(code, message, episode=None, cue=None, issue=None, **details):
+            row = {'code': code, 'message': message, **details}
+            if episode:
+                row['episode'] = episode
+            if cue:
+                row['cue_id'] = cue['id']
+            if issue:
+                row['issue_id'] = issue['id']
+            errors.append(row)
+
         if not wanted or not wanted <= set(self.data['episodes']):
-            return ['请选择有效集数']
-        for ep in sorted(wanted):
+            add('scope', '请选择有效集数')
+            return errors
+        for ep in sorted(wanted, key=episode_order):
             if self.data.get('mode') == 'generation' and not self.data['episodes'][ep].get('original_srt'):
-                errors.append(f'第{ep}集尚未生成字幕')
+                add('generation', f'第{ep}集尚未生成字幕', ep)
             previous = None
             for c in sorted((c for c in self.data['cues'] if c['episode'] == ep), key=lambda c: (accepted(c)['start_ms'], c['id'])):
                 row = accepted(c)
-                if delivery and not row['deleted'] and category(c, review_data) not in ('approved', 'text_clear', 'ai_corrected'):
-                    errors.append(f'{ep} / {c["source_number"] or c["id"][:8]} 仍有未完成审查/具体疑点/待采用修正')
-                if delivery and c.get('draft'):
-                    errors.append(f'{ep} / {c["source_number"]} 有未确认草稿')
+                if delivery:
+                    name = f'{ep} / {c["source_number"] or c["id"][:8]}'
+                    if c.get('draft'):
+                        reason = '有未确认的新增字幕或恢复草稿' if row['deleted'] else '有未确认草稿'
+                        add('draft', f'{name} {reason}', ep, c)
+                    elif not row['deleted']:
+                        status = categories[c['id']] if categories is not None else category(c, review_data)
+                        reason = {
+                            'incomplete': '尚未完成文字审查',
+                            'human': '尚未完成人工审查',
+                            'correction': '有未确认的 AI 修正',
+                            'term': '有待确认的术语',
+                            'candidate': '有待试听的机器初查疑点',
+                            'merged': '合并字幕仍需人工确认',
+                        }.get(status)
+                        if reason:
+                            add('review', f'{name} {reason}', ep, c)
                 if row['deleted']:
-                    if delivery and c.get('draft') and not c['draft']['deleted']:
-                        errors.append(f'{ep} 有尚未确认的新增/恢复字幕')
                     continue
-                errors += [f'{ep} / {c["source_number"] or c["id"][:8]}：{s}' for s in validate_row(row, self.data['episodes'][ep]['duration_ms'])]
+                for message in validate_row(row, self.data['episodes'][ep]['duration_ms']):
+                    add('format', f'{ep} / {c["source_number"] or c["id"][:8]}：{message}', ep, c)
                 if delivery:
                     label = f'{ep} / {c["source_number"] or c["id"][:8]} · {stamp(row["start_ms"])}'
                     lines = row['text'].splitlines()
                     if len(lines) > 2 or len(''.join(lines)) > 44:
-                        errors.append(f'{label}：字幕须在两行以内，且不超过 44 字符')
+                        add('format', f'{label}：字幕须在两行以内，且不超过 44 字符', ep, c)
                     if any(unicodedata.category(ch).startswith('P') and
                            (ord(ch) in SUBTITLE_PUNCTUATION or unicodedata.east_asian_width(ch) in ('F', 'W'))
                            for ch in row['text']):
-                        errors.append(f'{label}：请将标点改为英文半角')
+                        add('format', f'{label}：请将标点改为英文半角', ep, c)
                 if previous and row['start_ms'] < previous:
-                    errors.append(f'{ep} / {c["source_number"] or c["id"][:8]} · {stamp(row["start_ms"])}：与上一条重叠')
+                    add('overlap', f'{ep} / {c["source_number"] or c["id"][:8]} · {stamp(row["start_ms"])}：与上一条重叠', ep, c)
                 previous = max(previous or 0, row['end_ms'])
         if delivery:
             index = self.by_id()
+            added_for_issue = {c['added_for_issue']: c for c in self.data['cues']
+                               if c.get('added_for_issue') and not proposed(c)['deleted']}
             for issue in self.data['issues']:
                 linked_cue = index.get(issue.get('cue_id'))
                 scope = linked_cue['episode'] if linked_cue else str(issue.get('episode') or '')
@@ -843,9 +1160,10 @@ class Project:
                         and (not issue.get('cue_id') or retained)
                         and issue_in_scope(self.data, issue) and issue_pending(issue)):
                     excerpt = issue.get('script_text') or issue.get('evidence_text') or issue.get('message') or issue['id']
-                    errors.append(f'{scope or "集数未定位"} · {stamp(issue.get("start_ms", 0))}：{issue.get("kind", "独立疑点")}待处理，{excerpt[:100]}')
+                    add('issue', f'{scope or "集数未定位"} · {stamp(issue.get("start_ms", 0))}：{issue.get("kind", "独立疑点")}待处理，{excerpt[:100]}',
+                        scope, linked_cue or added_for_issue.get(issue['id']), issue)
             if any(not x.get('resolved') for x in self.data['opinion_conflicts']):
-                errors.append('有待处理的意见导入冲突')
+                add('conflict', '有待处理的意见导入冲突')
             for task in self.data.get('review_tasks', []):
                 if task.get('resolved') or not task_in_scope(self.data, task):
                     continue
@@ -854,19 +1172,29 @@ class Project:
                 scope.update(index[cid]['episode'] for cid in task.get('related_stable_ids', []) if cid in index)
                 scope.intersection_update(self.data['episodes'])
                 if not scope or scope & wanted:
-                    errors.append('有未处理的具体疑点或尚未完成的审查任务')
-                    break
+                    add('task', task.get('reason') or task.get('message') or '有尚未处理的审查任务',
+                        task_id=task['id'], related_episodes=sorted(scope, key=episode_order))
         return errors
 
-    def srt_text(self, episode):
+    def srt_text(self, episode, *, join_short_gaps=False):
         blocks, mapping = [], []
         rows = sorted((c for c in self.data['cues'] if c['episode'] == episode), key=lambda c: (accepted(c)['start_ms'], c['id']))
+        active = [c for c in rows if not accepted(c)['deleted']]
+        joined = {}
+        if join_short_gaps:
+            for left, right in zip(active, active[1:]):
+                end, target = accepted(left)['end_ms'], accepted(right)['start_ms']
+                if short_gap(end, target) and not any(
+                        accepted(item)['start_ms'] < target and accepted(item)['end_ms'] > end
+                        for item in active if item is not left):
+                    joined[left['id']] = target
         n = 0
         for c in rows:
             row = accepted(c)
             if not row['deleted']:
                 n += 1
-                blocks.append(f'{n}\n{stamp(row["start_ms"])} --> {stamp(row["end_ms"])}\n{row["text"].strip()}\n')
+                end = joined.get(c['id'], row['end_ms'])
+                blocks.append(f'{n}\n{stamp(row["start_ms"])} --> {stamp(end)}\n{row["text"].strip()}\n')
             mapping.append({'stable_id': c['id'], 'original_number': c['source_number'], 'exported_number': None if row['deleted'] else n,
                             'merged_ids': c.get('merged_ids'), 'merged_into': c.get('merged_into')})
         return '\n'.join(blocks), mapping

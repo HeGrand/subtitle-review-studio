@@ -10,6 +10,14 @@ from .generation import build_cues, install_cues
 from .processing import run_media, waveform
 
 
+def detect_speech_regions(audio):
+    from .onset import speech_regions
+    try:
+        return speech_regions(audio)
+    except Exception:
+        return None
+
+
 def retry_windows(rows, duration_ms):
     windows = []
     for i, row in enumerate(rows):
@@ -28,29 +36,60 @@ def retry_windows(rows, duration_ms):
 
 
 def run_whisperx(processor, project, key, audio, evidence, lines, settings, model_path, download_model):
+    from .whisperx_match import CUDA_DEPS
+
+    began = time.monotonic()
     backend = processor.automatic_backend(project, key, model_path, download_model, audio)
+    backend_seconds = round(time.monotonic() - began, 2)
     plan = project.root / 'cache/tmp' / (key + '-whisperx-plan.json')
     result = project.root / 'cache/tmp' / (key + '-whisperx-result.json')
+    status = result.with_name(key + '-whisperx-status.json')
+    recognition = result.with_name(key + '-whisperx-recognition.json')
+    status.unlink(missing_ok=True)
+    recognition.unlink(missing_ok=True)
     transcript_path = evidence / 'transcript-whisperx.json'
     atomic_json(plan, {'lines': lines, 'settings': settings})
     try:
         # The optional system-Python stack has its own dependencies.
         command = [sys.executable, '-E', '-X', 'utf8', '-m', 'app.whisperx_match', '--audio', str(audio), '--model', model_path,
                    '--download-model', download_model, '--cache', str(project.root / 'cache/models'),
-                   '--plan', str(plan), '--output', str(result), '--device', backend['device']]
+                   '--plan', str(plan), '--output', str(result), '--status', str(status), '--device', backend['device']]
+        use_gpu_alignment = backend['device'] == 'cuda' and (CUDA_DEPS / 'torch/lib/torch_cuda.dll').is_file()
+        gpu_command = command + ['--cuda-alignment', '--recognition-output', str(recognition)]
         processor.update(project, key, status='running', progress=20, device=backend['device'],
                          message='WhisperX 听写与文稿词级对齐')
+        began = time.monotonic()
+        alignment_fallback = False
+        needs_recognition = True
+        if use_gpu_alignment:
+            try:
+                processor.execute_child(gpu_command, project, key, status_path=status)
+                needs_recognition = False
+            except UserError:
+                alignment_fallback = True
+                status.unlink(missing_ok=True)
+                if recognition.is_file():
+                    processor.update(project, key, progress=69, message='GPU 对齐未完成，复用识别结果在 CPU 上对齐')
+                    processor.execute_child(command + ['--recognition-input', str(recognition)], project, key, status_path=status)
+                    needs_recognition = False
+                else:
+                    processor.update(project, key, progress=20, message='CUDA 对齐环境未能启动，改用 CPU 对齐')
         try:
-            processor.execute_child(command, project, key)
+            if needs_recognition:
+                processor.execute_child(command, project, key, status_path=status)
         except UserError as exc:
             from .acceleration import record_fallback
             if backend['device'] != 'cuda' or not any(x in str(exc).lower() for x in ('cuda', 'cublas', 'cudnn', 'out of memory')):
                 raise
             record_fallback(backend, exc)
             command[-1] = 'cpu'
+            status.unlink(missing_ok=True)
             processor.update(project, key, device='cpu', message='WhisperX GPU 未完成，使用 CPU 继续')
-            processor.execute_child(command, project, key)
+            processor.execute_child(command, project, key, status_path=status)
         data = read_json(result)
+        whisperx_seconds = round(time.monotonic() - began, 2)
+        processor.update(project, key, progress=94, message='检测连续人声与字幕短空档')
+        regions = detect_speech_regions(audio)
         with processor.mutex:
             if processor.stop.is_set():
                 raise InterruptedError('已暂停')
@@ -58,8 +97,12 @@ def run_whisperx(processor, project, key, audio, evidence, lines, settings, mode
             try:
                 atomic_json(transcript_path, data['transcript'])
                 project.data['episodes'][key]['transcript'] = str(transcript_path.relative_to(project.root))
-                return install_cues(project, key, data['transcript'], prepared_rows=data['rows'],
-                                    unmatched=data['unmatched'], unmatched_script=data['issues'], local_alignment=True)
+                installed = install_cues(project, key, data['transcript'], regions or (), prepared_rows=data['rows'],
+                                         unmatched=data['unmatched'], unmatched_script=data['issues'], local_alignment=True)
+                return dict(installed, gap_detection_complete=regions is not None,
+                            backend_seconds=backend_seconds, whisperx_seconds=whisperx_seconds,
+                            alignment_device=data['transcript']['execution']['alignment_device'],
+                            alignment_fallback=alignment_fallback)
             except Exception:
                 project.data = before
                 project.save()
@@ -67,6 +110,8 @@ def run_whisperx(processor, project, key, audio, evidence, lines, settings, mode
     finally:
         plan.unlink(missing_ok=True)
         result.unlink(missing_ok=True)
+        status.unlink(missing_ok=True)
+        recognition.unlink(missing_ok=True)
 
 
 def run_generation(processor, project, episodes, model_path, download_model):
@@ -105,7 +150,11 @@ def run_generation(processor, project, episodes, model_path, download_model):
                                           generation.get('settings', {}), model_path, download_model)
                     processor.update(project, key, status='done', progress=100,
                                      seconds=round(time.monotonic() - began, 2), audio_seconds=round(duration, 3),
-                                     message=f"WhisperX 已生成 {result['count']} 条，{result['unmatched_count']} 段待试听")
+                                     backend_seconds=result['backend_seconds'], whisperx_seconds=result['whisperx_seconds'],
+                                     message=f"WhisperX 已生成 {result['count']} 条，{result['unmatched_count']} 段待试听"
+                                     + (' · GPU 对齐' if result['alignment_device'] == 'cuda' else ' · CPU 对齐')
+                                     + ('（GPU 回退）' if result['alignment_fallback'] else '')
+                                     + ('' if result['gap_detection_complete'] else ' · 短空档未检测'))
                     continue
             transcript_path = evidence / 'transcript.json'
             if not transcript_path.exists():
@@ -148,11 +197,7 @@ def run_generation(processor, project, episodes, model_path, download_model):
                 except (UserError, OSError, ValueError):
                     retry_failed = True
             processor.update(project, key, progress=92, message='匹配剧本、断句并校准入点')
-            from .onset import speech_regions
-            try:
-                regions = speech_regions(audio)
-            except Exception:
-                regions = None
+            regions = detect_speech_regions(audio)
             with processor.mutex:
                 if processor.stop.is_set():
                     raise InterruptedError('已暂停')

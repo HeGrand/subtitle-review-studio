@@ -5,6 +5,7 @@ import re
 from . import ai_config
 from .core import UserError, validate_row
 from .generation import cue_layout
+from .review import confirms_current_text
 from .script_context import load_transcript, safe_path, signature, tokens
 
 
@@ -115,8 +116,10 @@ def review_rows(rows, failures=None):
               '即从合并后的字幕开头计数，断在第几个词之后（中文按字计）。这种建议保留所有原词。'
               '你没有听到音频，不猜测时间。只返回 JSON {"findings":[{"id":"原ID","reason":"具体问题",'
               '"text":"建议替换文字，重新断句或需试听时填空","boundary_after":0}]}。0 表示不调整边界。无具体问题用空数组。'
+              '如果识别文字有误、当前字幕已经用对了词，且没有其他问题，不要把它写进 findings。'
               '建议字幕最多两行、44字符，使用英文半角标点。')
     findings, reviewed, ignored = {}, set(), 0
+    by_id = {row['id']: row for row in rows}
 
     def run(batch, retry=False):
         nonlocal ignored
@@ -141,7 +144,14 @@ def review_rows(rows, failures=None):
             elif failures is not None:
                 failures.append('有一批字幕返回的格式无效')
             return
-        findings.update(parsed)
+        for cid, finding in parsed.items():
+            reason, replacement, boundary = finding
+            row = by_id[cid]
+            text = row.get('subtitle', '')
+            if (not boundary and replacement in ('', text) and not row.get('script_coverage')
+                    and confirms_current_text(reason, text, row.get('script'))):
+                continue
+            findings[cid] = finding
         reviewed.update(parsed if rejected else allowed)
         ignored += rejected
 

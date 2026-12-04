@@ -33,6 +33,8 @@ internal static class StudioLauncher
             {
                 start.EnvironmentVariables["HF_HUB_OFFLINE"] = "1";
                 start.EnvironmentVariables["HF_HUB_DISABLE_TELEMETRY"] = "1";
+                start.EnvironmentVariables["TRANSFORMERS_OFFLINE"] = "1";
+                start.EnvironmentVariables["HF_DATASETS_OFFLINE"] = "1";
                 start.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
             }
             using (Process.Start(start)) { }

@@ -157,14 +157,18 @@ class Processor:
 
     def pause(self):
         self.stop.set()
-        if self.child and self.child.poll() is None:
-            self.child.kill()
+        child = self.child
+        if child and child.poll() is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
         if self.thread:
             self.thread.join(timeout=15)
         if self.active():
             raise UserError('任务尚未停止，请稍后重试；当前项目未切换。')
 
-    def start(self, project, episodes, model_path='', download_model='small'):
+    def start(self, project, episodes, model_path='', download_model='small', *, skip_missing=False):
         if self.active():
             raise UserError('已有本地任务正在运行。')
         if not episodes or not set(episodes) <= set(project.data['episodes']):
@@ -175,6 +179,12 @@ class Processor:
             episodes = [ep for ep in episodes if not has_generated(project, ep)]
             if not episodes:
                 raise UserError('所选集数已生成，不会覆盖听改进度。')
+        missing = []
+        if skip_missing:
+            missing = [ep for ep in episodes if not Path(project.data['episodes'][ep].get('media') or '.').is_file()]
+            episodes = [ep for ep in episodes if ep not in missing]
+            if not episodes:
+                return {'episodes': [], 'missing': missing}
         if not model_path:
             bundled = sorted((APP_ROOT / '.runtime/models').glob('*/model.bin'))
             if bundled:
@@ -182,12 +192,18 @@ class Processor:
         if (APP_ROOT / 'portable.json').exists() and not model_path:
             raise UserError('便携包内的识别模型缺失，请重新完整解压便携包；未自动联网下载。')
         self.stop.clear()
+        if skip_missing:
+            for ep in episodes:
+                project.data['jobs'][ep] = {'status': 'queued', 'progress': 0, 'message': '等待本轮批量生成'}
+            project.save()
         if generating:
             from .generation_jobs import run_generation
             self.thread = threading.Thread(target=run_generation, args=(self, project, episodes, model_path, download_model), daemon=True)
         else:
             self.thread = threading.Thread(target=self._run, args=(project, episodes, model_path, download_model), daemon=True)
         self.thread.start()
+        if skip_missing:
+            return {'episodes': episodes, 'missing': missing}
 
     def update(self, project, ep, **values):
         with self.mutex:

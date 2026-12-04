@@ -278,6 +278,31 @@ class GenerationTests(unittest.TestCase):
             self.assertFalse(folder.with_suffix('.zip').exists())
         self.assertEqual(self.p.data['exports'][-1]['type'], 'delivery')
 
+    def test_split_episode_ids_keep_video_manuscript_and_exports_separate(self):
+        self.script.write_text('EPISODE 38\nROSE: Whole episode line.\n'
+                               '第38b集\nROSE: Second part.\n', encoding='utf-8')
+        imported = import_script(self.p, self.script)
+        self.assertEqual(imported['episodes'], ['38', '38B'])
+        other_media = self.root / '38B.wav'
+        other_media.write_bytes(b'second part media')
+        self.assertEqual(add_video(self.p, '038a', self.media, 'en')['episode'], '38A')
+        self.assertEqual(add_video(self.p, '38B', other_media, 'en')['episode'], '38B')
+        with self.assertRaises(UserError):
+            add_video(self.p, '38a', other_media, 'en')
+        self.assertFalse(any(row['episode'] == '38A' for row in self.p.data['generation']['lines']))
+        confirm_lines(self.p, '38a', 'en', ['First part.'])
+        install_cues(self.p, '38A', transcript('First part.'))
+        install_cues(self.p, '38B', transcript('Second part.'))
+        exported = export_srt(self.p, self.root)
+        current = Path(exported['directory'])
+        self.assertEqual([Path(path).name for path in exported['files']], ['38A.srt', '38B.srt'])
+        self.assertIn('First part.', (current / '38A.srt').read_text(encoding='utf-8'))
+        self.assertIn('Second part.', (current / '38B.srt').read_text(encoding='utf-8'))
+        path = self.p.root
+        self.p.close()
+        self.p = Project.open(path)
+        self.assertEqual(self.p.snapshot()['episodes']['38B']['media'], str(other_media))
+
     def test_generation_calibrates_small_onset_shift_and_flags_large_shift(self):
         add_video(self.p, 32, self.media, 'en')
         heard = transcript('Hello there. Goodbye for now.')
@@ -371,6 +396,45 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual([x['text'] for x in data['lines']], ["You're here!", '你来了！', 'Goodbye.', '再见。'])
         self.assertEqual(set(data['episode_source']), {'32', '33'})
 
+    def test_whisperx_gpu_alignment_fallback_reuses_recognition(self):
+        from app.generation_jobs import run_whisperx
+        add_video(self.p, 32, self.media, 'en')
+        evidence = self.p.root / 'evidence/32'
+        evidence.mkdir(exist_ok=True)
+        cuda = self.root / 'cuda-deps'
+        (cuda / 'torch/lib').mkdir(parents=True)
+        (cuda / 'torch/lib/torch_cuda.dll').touch()
+        processor = Processor(threading.RLock())
+        attempts = []
+
+        def execute(command, project, episode, **kwargs):
+            device = command[command.index('--device') + 1]
+            if '--recognition-output' in command:
+                attempts.append(('recognize', device))
+                Path(command[command.index('--recognition-output') + 1]).write_text('{}', encoding='utf-8')
+                self.assertIn('--cuda-alignment', command)
+                attempts.append(('align', 'cuda'))
+                raise UserError('CUDA out of memory')
+            if '--recognition-input' in command:
+                device = 'cpu'
+            attempts.append(('align', device))
+            self.assertTrue(Path(command[command.index('--recognition-input') + 1]).is_file())
+            if device == 'cuda':
+                raise UserError('CUDA out of memory')
+            heard = transcript('You are here.')
+            heard['execution'] = {'device': 'cuda', 'alignment_device': 'cpu'}
+            result = {'transcript': heard, 'rows': build_cues(heard, [], 'en'), 'unmatched': [], 'issues': []}
+            Path(command[command.index('--output') + 1]).write_text(json.dumps(result), encoding='utf-8')
+
+        with (patch('app.whisperx_match.CUDA_DEPS', cuda),
+              patch.object(processor, 'automatic_backend', return_value={'device': 'cuda'}),
+              patch.object(processor, 'execute_child', side_effect=execute)):
+            result = run_whisperx(processor, self.p, '32', self.media, evidence, [], {}, '', '')
+        self.assertEqual(attempts, [('recognize', 'cuda'), ('align', 'cuda'), ('align', 'cpu')])
+        self.assertTrue(result['alignment_fallback'])
+        self.assertEqual(result['alignment_device'], 'cpu')
+        self.assertFalse((self.p.root / 'cache/tmp/32-whisperx-recognition.json').exists())
+
     def test_actual_words_win_over_changed_script(self):
         result = build_cues(transcript('I was trying to save you.'), [script_line('I was trying to protect you.')], 'en')
         text = ' '.join(x['text'].replace('\n', ' ') for x in result)
@@ -422,6 +486,22 @@ class GenerationTests(unittest.TestCase):
         self.p.undo()
         self.assertEqual(first['accepted']['end_ms'], previous_end)
         self.assertEqual(first['status'], 'approved')
+
+    def test_whisperx_short_gap_preserves_onset_and_protects_unmatched_dialogue(self):
+        add_video(self.p, 32, self.media, 'en')
+        heard = transcript('One two. Three four. Five six.')
+        rows = build_cues(heard, [], 'en')
+        for row, (start, end) in zip(rows, [(0, 500), (600, 1000), (1100, 1650)]):
+            row.update(start_ms=start, end_ms=end, reasons=[])
+        issue = dict(start_ms=1020, end_ms=1080, script_text='Wait.', evidence_text='Wait.', estimated=False)
+        install_cues(self.p, '32', heard, [(220, 1750)], prepared_rows=rows,
+                     unmatched_script=[issue], local_alignment=True)
+        first, second, third = self.p.data['cues']
+        self.assertEqual(first['accepted']['start_ms'], 0)
+        self.assertEqual(first['accepted']['end_ms'], second['accepted']['start_ms'])
+        self.assertIn('local_alignment_hash', first)
+        self.assertEqual(second['accepted']['end_ms'], 1000)
+        self.assertEqual(third['accepted']['start_ms'], 1100)
 
     def test_missing_negation_is_not_inserted_and_difference_is_flagged(self):
         result = build_cues(transcript('We do want to leave.'), [script_line('We do not want to leave.')], 'en')

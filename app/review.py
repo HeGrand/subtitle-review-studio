@@ -2,7 +2,7 @@
 import copy
 import re
 import difflib
-from .core import digest, now, UserError
+from .core import digest, episode_order, now, UserError
 
 LABELS = {'human': '具体疑点待人工', 'term': '术语集中确认', 'draft': '人工草稿待确认', 'candidate': '机器初查候选',
           'incomplete': '文字审查未完成', 'text_clear': '文字审查未见具体问题',
@@ -14,9 +14,33 @@ def valid_review(c):
     return r if r.get('snapshot_hash') == digest(c['accepted']) else {}
 
 
-def api_review_reason(c):
+def confirms_current_text(reason, text, excerpt):
+    """Recognize a standalone confirmation backed by the matching script excerpt."""
+    if not reason or not excerpt or text.split() != excerpt.split():
+        return False
+    match = re.fullmatch(r'识别文字为\s*([^，；。]+)，文稿为\s*([^，；。]+)；字幕已用\s*([^，；。]+)，正确[。.]?', reason)
+    if not match:
+        return False
+    heard, scripted, used = (part.strip(' \t`"“”') for part in match.groups())
+    return bool(scripted and scripted == used and heard != used and used in text)
+
+
+def api_review_state(c):
     review = c.get('api_review', {})
-    return review.get('reason') if review.get('snapshot_hash') == digest(c['accepted']) else None
+    if review.get('snapshot_hash') != digest(c['accepted']):
+        return {}
+    reason = review.get('reason')
+    excerpt = (c.get('generation_source') or {}).get('script_excerpt')
+    if not c.get('script_coverage') and confirms_current_text(reason, c['accepted']['text'], excerpt):
+        for opinion in c.get('opinions', []):
+            if (opinion.get('origin') == 'api_review' and opinion.get('reason') == reason
+                    and not opinion.get('suggestion') and not opinion.get('layout_suggestion')):
+                return {'result': 'clear'}
+    return review
+
+
+def api_review_reason(c):
+    return api_review_state(c).get('reason')
 
 
 def valid_local_alignment(c):
@@ -101,8 +125,7 @@ def category(c, data):
         return 'term' if c['id'] in data.get('_term_routes',{}) and not tasks else 'human'
     if r.get('result') == 'correction':
         return 'correction'
-    api = c.get('api_review', {})
-    api_clear = api.get('result') == 'clear' and api.get('snapshot_hash') == digest(c['accepted'])
+    api_clear = api_review_state(c).get('result') == 'clear'
     if r.get('result') in ('clear', 'correction_applied') or api_clear or valid_local_alignment(c):
         if any(i.get('cue_id') in related and issue_pending(i) for i in data['issues']):
             return 'candidate'
@@ -281,7 +304,7 @@ def safe_correction(c, o):
 def merge_plan(project):
     refs = '\n'.join((project.root / r['text_file']).read_text(encoding='utf-8') for r in project.data['references'])
     known = set(re.findall(r'\b(?:Mr|Mrs|Ms|Dr)\.\s+([A-Z][a-zA-Z\'-]+)', refs))
-    rows = sorted(project.data['cues'], key=lambda c: (int(c['episode']), c['accepted']['start_ms'], c.get('source_number') or 0))
+    rows = sorted(project.data['cues'], key=lambda c: (episode_order(c['episode']), c['accepted']['start_ms'], c.get('source_number') or 0))
     candidates = []
     for a, b in zip(rows, rows[1:]):
         ra, rb = a['accepted'], b['accepted']

@@ -6,7 +6,8 @@ from .generation import require_generation
 
 
 def layout(project, cue_id, action, values):
-    require_generation(project)
+    if action != 'split':
+        require_generation(project)
     cue = project.by_id().get(cue_id)
     if not cue or proposed(cue)['deleted'] or cue.get('draft_time_error'):
         raise UserError('请选择有效字幕并先修复时间')

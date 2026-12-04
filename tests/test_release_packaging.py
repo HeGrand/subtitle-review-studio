@@ -37,7 +37,13 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_whisperx_overlay_uses_the_program_root(self):
         runtime=self.root/'.runtime/whisperx';runtime.mkdir(parents=True)
         (runtime/'components.json').write_text('{}',encoding='utf-8')
+        cuda=runtime/'cuda-deps/torch/lib';cuda.mkdir(parents=True)
+        (cuda/'torch_cuda.dll').write_bytes(b'synthetic CUDA library')
         result=self.run_packager();self.assertEqual(result.returncode,0,result.stderr)
+        with zipfile.ZipFile(next(self.out.glob('*whisperx-cuda-part1.zip'))) as z:
+            self.assertIn('.runtime/whisperx/cuda-deps/torch/lib/torch_cuda.dll', z.namelist())
+        with zipfile.ZipFile(next(self.out.glob('*whisperx-en-addon.zip'))) as z:
+            self.assertFalse(any('/cuda-deps/' in name for name in z.namelist()))
         with zipfile.ZipFile(next(self.out.glob('*windows-x64.zip'))) as z:
             self.assertFalse(any('/whisperx/' in name for name in z.namelist()))
         with zipfile.ZipFile(next(self.out.glob('*whisperx-en-addon.zip'))) as z:

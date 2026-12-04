@@ -1,4 +1,4 @@
-# 字幕工作室 · Subtitle Review Studio
+# 字幕工作室 v1.0.0 · Subtitle Review Studio
 
 **在本机完成字幕初查，把有依据的意见交给 AI，把最终取舍留给人。**
 
@@ -10,21 +10,20 @@ A local-first subtitle review workbench for Windows: Whisper transcription, auto
 
 普通用户请到 [Releases](https://github.com/HeGrand/subtitle-review-studio/releases) 下载 Windows 便携版。GitHub 页面上的 **Code → Download ZIP 是源码，不包含运行环境或识别模型**。
 
-- **已有旧版**：可只下载`update.zip`，关闭旧程序后覆盖到程序目录；不必重下模型/GPU，详见安装说明。
-- **主程序包**：内含 Python、依赖、FFmpeg 和多语言识别模型，解压后可用 CPU 初查。
-- **英文 WhisperX 组件包（可选）**：与同版本主程序配套，解压到主程序目录，合并 `.runtime`。内含英文词级对齐模型，可离线进行文稿匹配。
-- **GPU 组件包（可选）**：NVIDIA 用户将它解压到主程序目录，合并 `.runtime` 文件夹，即可自动测速并启用 GPU。无需安装系统 CUDA。
-- 发布附件附带 SHA-256 清单。请完整解压后双击 **字幕工作室.exe**，不要在压缩包内直接运行。
+- **Windows 完整离线包**包含运行环境、FFmpeg、多语言识别模型、英文 WhisperX 对齐模型和 NVIDIA 推理组件。完整解压后双击 **字幕工作室.exe**。
+- **轻量更新包**供已安装同版本系列完整离线包的用户覆盖更新，复用原有 Python、模型和 CUDA 组件。
+- 0.3.x 用户请先解压完整离线包。原项目可直接打开，继续使用已有字幕与审查进度。
+- 发布附件附带 SHA-256 校验文件。
 
 GPU 加速仍需要电脑已有兼容的 NVIDIA 显卡和驱动。没有可用 GPU 时自动使用 CPU。[详细安装说明](docs/INSTALL.md)
 
-## v0.2：统一选择与真实路径拖放
+## 正式版工作台
 
 Windows便携版现在默认打开桌面窗口。视频/SRT文件夹、模型目录、新建或打开项目路径可从资源管理器拖入，显示真实完整路径，包括Windows已连接且有权限的UNC共享盘。JSON和剧本拖到对应区域即可读取/导入，并显示来源。
 
 桌面版使用 Windows 文件窗口，视频可以多选。浏览器版使用应用内文件浏览器，支持磁盘和共享盘路径。
 
-## v0.3 剧本匹配生成字幕
+## 剧本文稿匹配
 
 首页有两个独立入口：**生成字幕**与**校对已有字幕**。旧项目继续按原方式打开，生成项目不需要已有 SRT。
 
@@ -85,6 +84,9 @@ CPU 使用 int8，GPU 使用 float16；模型及解码设置保持一致，数�
 git clone https://github.com/HeGrand/subtitle-review-studio.git
 cd subtitle-review-studio
 python -m pip install --target .runtime/deps -r requirements.txt
+npm ci
+npm --prefix workbench ci
+npm run build:workbench
 python scripts/build_launcher.py
 .\字幕工作室.exe
 ```
@@ -97,12 +99,12 @@ python scripts/build_launcher.py
 
 ## 开发与测试
 
-后端使用 Python 标准库 HTTP 服务，前端为原生 HTML/CSS/JavaScript。识别在可停止的独立子进程中运行，项目及证据保存在使用者选择的目录。
+桌面工作台使用 Electron、React 和 TypeScript，后端使用 Python 标准库 HTTP 服务。识别在可暂停的独立子进程中运行，项目及证据保存在使用者选择的目录。
 
 ```powershell
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
-node --check web/app.js
+npm run build:workbench
 ```
 
 浏览器测试、CPU/GPU 对照和便携验收入口见 [CONTRIBUTING.md](CONTRIBUTING.md)。测试使用合成字幕和临时项目，不需要任何真实剧集。

@@ -1,0 +1,20 @@
+.export-page{width:min(100%,1080px);margin:0 auto;padding:24px clamp(14px,4vw,34px);flex:1;display:flex;flex-direction:column;gap:16px;min-width:0}
+.export-content{display:grid;gap:14px}
+.export-settings,.export-checks,.export-message{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:13px}
+.export-settings{display:grid;grid-template-columns:minmax(148px,.33fr) minmax(0,1fr);align-items:end;gap:14px}
+.export-settings .folder{border:1px solid var(--line);padding-left:10px;border-radius:7px}
+.export-settings .folder button{flex:none;margin:-1px}
+.export-label{display:block;font-size:13px;color:var(--muted);margin-bottom:5px}
+.export-checks{display:grid;gap:8px}
+.export-message{display:grid;gap:7px;justify-items:start;overflow-wrap:anywhere}
+.export-message strong{display:flex;align-items:center;gap:6px}
+.export-message .actions{flex-wrap:wrap}
+.export-message>.folder{width:100%}
+.export-problem{display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--line);padding:8px 0 0}
+.export-problem p{overflow-wrap:anywhere}
+.export-problem button{flex:none}
+.export-actions{position:sticky;bottom:0;margin-top:auto;padding:12px 0;background:var(--bg);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.export-actions .primary:disabled{background:var(--raised);border-color:var(--line);color:color-mix(in srgb,var(--muted) 75%,var(--panel));opacity:1}
+@media(max-width:700px){.export-settings{grid-template-columns:minmax(0,1fr)}.export-actions{flex-wrap:wrap}}
+.export-settings .export-short-gaps{display:flex;flex-direction:row;align-items:center;gap:7px}
+.export-short-gaps input{width:auto}

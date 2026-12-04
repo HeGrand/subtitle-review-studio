@@ -3,6 +3,7 @@ import json
 import re
 from functools import lru_cache
 from pathlib import Path
+from .core import normalize_episode
 
 TOKEN = re.compile(r"[a-zA-Z0-9]+(?:['’][a-zA-Z0-9]+)*|[\u3400-\u9fff]")
 
@@ -25,11 +26,11 @@ def safe_path(root, relative):
 
 
 def episode_number(text):
-    match = re.fullmatch(r'(?:EPISODE|EP)\s*(\d+)', text, re.I)
+    match = re.fullmatch(r'(?:EPISODE|EP)\s*(\d{1,6})([A-Za-z]?)', text, re.I)
     if not match:
-        match = re.fullmatch(r'第\s*(\d+)\s*集', text)
+        match = re.fullmatch(r'第\s*(\d{1,6})([A-Za-z]?)\s*集', text)
     if match:
-        return str(int(match[1]))
+        return str(int(match[1])) + match[2].upper()
     match = re.fullmatch(r'第([零〇一二两三四五六七八九十百]+)集', text)
     if not match:
         return None
@@ -83,6 +84,8 @@ def script_match(root, references, episode, text, nearby_texts=()):
     if not query:
         return empty
     neighbors = [[t[0] for t in tokens(value)] for value in nearby_texts if value]
+    target = normalize_episode(episode)
+    parent = target[:-1] if target and target[-1].isalpha() else target
     matches = []
     for ref in refs:
         relative = ref.get('text_file')
@@ -92,7 +95,8 @@ def script_match(root, references, episode, text, nearby_texts=()):
         paragraphs, index = source_index(signature(path))
         for pos, offset in index.get(query[0], []):
             raw, ts, line, ep = paragraphs[pos]
-            if ep is not None and ep != str(int(episode)):
+            script_episode = normalize_episode(ep)
+            if ep is not None and script_episode not in (target, parent):
                 continue
             if [t[0] for t in ts[offset:offset + len(query)]] != query:
                 continue

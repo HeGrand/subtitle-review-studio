@@ -1,7 +1,8 @@
 'use strict';
-const {app,BrowserWindow,ipcMain,dialog,Menu}=require('electron');
+const {app,BrowserWindow,ipcMain,dialog,Menu,clipboard,shell}=require('electron');
 const fs=require('node:fs');const fsp=fs.promises;const path=require('node:path');const http=require('node:http');const {spawn}=require('node:child_process');
 const {normalizeAbsolute}=require('./paths.cjs');
+const {version}=require('./package.json');
 const root=fs.realpathSync(process.env.SUBTITLE_APP_ROOT||path.join(__dirname,'..'));
 const appId='SubtitleReviewStudio.Desktop';
 const studioIcon=path.join(__dirname,'studio.ico');
@@ -14,10 +15,10 @@ function get(url,headers={}){return new Promise((resolve,reject)=>{
 });}
 async function verifyServer(url){
  if(!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))throw Error('无效的本机服务地址');
- const page=await get(url);const token=page.match(/name="app-token" content="([^"]+)"/);
- if(!page.includes('LOCAL REVIEW STUDIO')||!token)throw Error('无法核对本机字幕服务');
+ const page=await get(url+'workbench/');const token=page.match(/name="app-token" content="([^"]+)"/);
+ if(!page.includes('id="root"')||!token)throw Error('无法核对本机字幕服务');
  const info=JSON.parse(await get(url+'api/capabilities',{'X-App-Token':token[1]}));
- if(!info.file_browser||fs.realpathSync(info.app_root).toLowerCase()!==root.toLowerCase())throw Error('本机服务版本或目录不匹配');
+ if(info.version!==version||!info.file_browser||fs.realpathSync(info.app_root).toLowerCase()!==root.toLowerCase())throw Error('本机服务版本或目录不匹配');
  return url;
 }
 async function startServer(){
@@ -45,6 +46,30 @@ function trusted(event){
  if(new URL(event.senderFrame.url).origin!==origin)throw Error('页面地址不匹配');
 }
 const mediaFilter={name:'视频和音频',extensions:['mp4','mkv','mov','avi','webm','wav','mp3','m4a','flac','aac']};
+const magnetPreference=path.join(userData,'review-magnet.json');
+ipcMain.handle('subtitle:review-magnet', (event, enabled) => {
+ trusted(event);
+ if (enabled === undefined) {
+  try { return JSON.parse(fs.readFileSync(magnetPreference,'utf8')) !== false; }
+  catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+ }
+ if (typeof enabled !== 'boolean') throw Error('磁吸设置无效');
+ fs.writeFileSync(magnetPreference+'.tmp',JSON.stringify(enabled),{encoding:'utf8'});
+ fs.renameSync(magnetPreference+'.tmp',magnetPreference);
+ return enabled;
+});
+ipcMain.handle('subtitle:copy-text',(event,text)=>{
+ trusted(event);
+ if(typeof text!=='string'||text.length>2_000_000)throw Error('复制内容过长，请缩小范围后重试');
+ clipboard.writeText(text);
+});
+ipcMain.handle('subtitle:open-folder',async(event,value)=>{
+ trusted(event);
+ const directory=normalizeAbsolute(value);
+ if(!(await fsp.stat(directory)).isDirectory())throw Error('此目录已移动或不可用。');
+ const error=await shell.openPath(directory);
+ if(error)throw Error(error);
+});
 ipcMain.handle('subtitle:pick-path',async(event,kind,initial)=>{
  trusted(event);
  const filters=new Map([
@@ -94,9 +119,14 @@ else{
     window.setAppDetails({appId,appIconPath:launcher,relaunchCommand:`"${launcher}"`,relaunchDisplayName:'字幕工作室'});
    }
    window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-   window.webContents.on('will-navigate',(event,target)=>{if(new URL(target).origin!==origin)event.preventDefault();});
+   window.webContents.on('will-navigate',(event,target)=>{
+    const url=new URL(target);
+    if(url.origin!==origin||url.pathname!=='/workbench/')event.preventDefault();
+   });
    window.on('close',event=>{if(!approvedExit){event.preventDefault();if(!closePending){closePending=true;window.webContents.send('subtitle:close-request');}}});
-   window.once('ready-to-show',()=>{if(process.env.SUBTITLE_TEST_HIDDEN!=='1')window.show();});await window.loadURL(url);
+   if(!fs.existsSync(path.join(root,'workbench/dist/index.html')))throw Error('缺少新版工作台文件，请从完整的应用目录启动。');
+   window.once('ready-to-show',()=>window.show());
+   await window.loadURL(url+'workbench/');
   }catch(error){dialog.showErrorBox('字幕工作室未启动',error.message);approvedExit=true;app.quit();}
  });
  app.on('window-all-closed',()=>app.quit());

@@ -78,7 +78,7 @@
  }
  function pathTarget(target){return target.closest('[data-path-kind]')||target.closest('.path-input')?.querySelector('input')||target.closest('label')?.querySelector('[data-path-kind]');}
  for(const id of ['media-dir','srt-dir'])$(id).dataset.pathKind='folder';
- document.addEventListener('dragover',e=>{if([...e.dataTransfer.types].includes('Files')||pathTarget(e.target)){e.preventDefault();document.querySelectorAll('.drop-active').forEach(zone=>zone.classList.remove('drop-active'));const zone=e.target.closest('.drop-zone,.path-input')||pathTarget(e.target);zone?.classList.add('drop-active');}});
+ document.addEventListener('dragover',e=>{if([...e.dataTransfer.types].includes('Files')||pathTarget(e.target)){e.preventDefault();document.querySelectorAll('.drop-active').forEach(zone=>zone.classList.remove('drop-active'));const zone=e.target.closest('.drop-zone,.path-input')||pathTarget(e.target)||e.target.closest('#generation-queue');zone?.classList.add('drop-active');}});
  document.addEventListener('dragleave',e=>{if(!e.currentTarget.contains(e.relatedTarget))document.querySelectorAll('.drop-active').forEach(zone=>zone.classList.remove('drop-active'));});
  document.addEventListener('drop',handle(async e=>{
   const files=Array.from(e.dataTransfer.files),input=pathTarget(e.target),opinion=e.target.closest('#opinion-drop'),reference=e.target.closest('#reference-drop');
@@ -95,6 +95,14 @@
   }
   if(opinion)return importOpinions(files);
   if(reference)return importReferences(files,$('reference-kind').value);
+  if(files.length&&e.target.closest('#generation-queue')){
+   if(!window.subtitleDesktop?.filePath)throw Error('请在字幕工作室桌面窗口拖入视频');
+   files.forEach(file=>checkFile(file,'media'));
+   const paths=files.map(file=>window.subtitleDesktop.filePath(file));
+   if(paths.some(path=>!path))throw Error('无法读取拖入视频的本机路径，请从 Windows 资源管理器拖入');
+   await window.addDroppedGenerationVideos(paths);
+   return;
+  }
   if(files.length)toast('请拖到对应路径框、剧本区域或AI意见区域',true);
  }));
  window.localFiles={pick,importOpinions,importReferences,absoluteText,

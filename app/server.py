@@ -1,5 +1,6 @@
 import argparse
 import copy
+import errno
 import json
 import mimetypes
 import os
@@ -15,7 +16,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .core import APP_ROOT, Project, UserError, atomic_json, read_json, scan_pairs, inside
+from .core import APP_ROOT, Project, UserError, atomic_json, episode_order, normalize_episode, read_json, scan_pairs, inside
 from .processing import Processor, waveform
 from .exchange import export_srt, export_ai, import_opinions, backup
 from .acceleration import public_status
@@ -114,12 +115,33 @@ class Handler(BaseHTTPRequestHandler):
             self.authorize(False)
             parsed = urllib.parse.urlsplit(self.path)
             path, q = parsed.path, urllib.parse.parse_qs(parsed.query)
+            portable = (APP_ROOT / 'portable.json').is_file()
             if path in ('/', '/index.html'):
-                page = (APP_ROOT / 'web/index.html').read_text(encoding='utf-8').replace('__APP_TOKEN__', STATE.token)
-                return self.send(200, page.encode(), 'text/html; charset=utf-8')
+                if portable or not (APP_ROOT / 'web/index.html').is_file():
+                    self.send_response(302)
+                    self.send_header('Location', '/workbench/')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                page = (APP_ROOT / 'web/index.html').read_text(encoding='utf-8')
+                return self.send(200, page.replace('__APP_TOKEN__', STATE.token).replace('__APP_VERSION__', __version__).encode(),
+                                 'text/html; charset=utf-8')
             if path == '/studio.svg':
-                return self.send(200, (APP_ROOT / 'web/studio.svg').read_bytes(), 'image/svg+xml')
-            if path in ('/style.css', '/review.css', '/app.js', '/review-helpers.js', '/file-access.js', '/file-access.css', '/generation.js', '/generation.css', '/split-wave.js'):
+                logo = APP_ROOT / 'workbench/dist/studio.svg'
+                if not logo.is_file() and not portable:
+                    logo = APP_ROOT / 'web/studio.svg'
+                return self.send(200, logo.read_bytes(), 'image/svg+xml')
+            if path == '/workbench/':
+                entry = APP_ROOT / 'workbench/dist/index.html'
+                if not entry.is_file():
+                    return self.send(404, b'Run npm run build:workbench first.', 'text/plain; charset=utf-8')
+                page = entry.read_text(encoding='utf-8').replace('__APP_TOKEN__', STATE.token)
+                return self.send(200, page.encode('utf-8'), 'text/html; charset=utf-8')
+            if re.fullmatch(r'/workbench/assets/[A-Za-z0-9_.-]+\.(?:js|css)', path):
+                asset = APP_ROOT / 'workbench/dist/assets' / path.rsplit('/', 1)[1]
+                if asset.is_file():
+                    return self.send(200, asset.read_bytes(), 'text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8')
+            if not portable and path in ('/style.css', '/review.css', '/app.js', '/review-helpers.js', '/file-access.js', '/file-access.css', '/generation.js', '/generation.css', '/split-wave.js'):
                 return self.send(200, (APP_ROOT / 'web' / path[1:]).read_bytes(), 'text/css' if path.endswith('.css') else 'text/javascript; charset=utf-8')
             self.authorize()
             if path == '/api/capabilities':
@@ -132,11 +154,30 @@ class Handler(BaseHTTPRequestHandler):
                     STATE.client_check(self.headers.get('X-Client'))
                     return self.send(200, {'project': STATE.project.snapshot() if STATE.project else None, 'recent': STATE.recent(),
                                            'models': models_available(), 'processing': STATE.processor.active(),'acceleration':public_status(),'file_access':True})
+            if path == '/api/export-check':
+                with STATE.mutex:
+                    STATE.client_check(self.headers.get('X-Client'))
+                    p = STATE.project
+                    if not p or q.get('project') != [p.data['project_id']]:
+                        raise UserError('项目已切换，请重新检查导出。')
+                    episodes = q.get('episode') or sorted(p.data['episodes'], key=episode_order)
+                    missing_media = []
+                    for ep in episodes:
+                        media = p.data['episodes'].get(ep, {}).get('media')
+                        if media:
+                            try:
+                                exists = Path(media).is_file()
+                            except OSError:
+                                exists = False
+                            if not exists:
+                                missing_media.append({'episode': ep, 'path': media})
+                    return self.send(200, {'current': p.export_checks(episodes), 'delivery': p.export_checks(episodes, True),
+                                           'missing_media': missing_media, 'revision': p.data['revision']})
             if path == '/api/waveform':
                 with STATE.mutex:
                     p = STATE.project
                     ep = q.get('episode', [''])[0]
-                    if not p or ep not in p.data['episodes']:
+                    if not p or ep not in p.data['episodes'] or ('project' in q and q['project'] != [p.data['project_id']]):
                         raise UserError('集数不存在')
                     e = p.data['episodes'][ep]
                     if not e.get('audio'):
@@ -226,7 +267,12 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.client_check(self.headers.get('X-Client'))
             if route == 'ai-config-save':
                 from .ai_config import save_config
-                return self.send(200, {'ok': True, 'result': save_config(body)})
+                with STATE.mutex:
+                    return self.send(200, {'ok': True, 'result': save_config(body)})
+            if route == 'export-folder':
+                from .ai_config import save_export_folder
+                with STATE.mutex:
+                    return self.send(200, {'ok': True, 'result': save_export_folder(body['folder'])})
             if route == 'ai-config-test':
                 from .ai_config import test_connection
                 return self.send(200, {'ok': True, 'result': test_connection()})
@@ -299,11 +345,30 @@ class Handler(BaseHTTPRequestHandler):
                     if route == 'legacy':
                         p.save()
                     raise
-                self.send(200, {'ok': True, 'result': result})
+                response = {'ok': True, 'result': result}
+                if body.get('return_project') and route in ('edit', 'undo', 'redo', 'add-cue', 'resolve', 'issue-candidate',
+                                                            'review-avoid-overlap', 'review-trim-neighbor', 'review-join-boundary',
+                                                            'subtitle-layout', 'review-short-gaps', 'review-add-gap', 'apply-certain'):
+                    response['project'] = p.snapshot()
+                self.send(200, response)
         except (OSError, ValueError, KeyError, TypeError, UserError) as exc:
+            if locals().get('route') in ('export', 'export-folder') and isinstance(exc, OSError):
+                if getattr(exc, 'winerror', None) in (32, 33) or exc.errno == errno.EBUSY:
+                    code, message = 'file_busy', '输出文件或文件夹正被其他程序占用。'
+                elif exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    code, message = 'directory_access', '无法写入所选目录。'
+                elif exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    code, message = 'directory_missing', '保存目录已移动或磁盘未连接。'
+                elif exc.errno == errno.ENOSPC:
+                    code, message = 'disk_full', '保存目录所在的磁盘空间不足。'
+                else:
+                    code, message = 'export_io', '写入字幕时发生文件错误。'
+                return self.send(400, {'error': message, 'code': code, 'detail': traceback.format_exc()})
             self.send(400, {'error': str(exc)})
         except Exception as exc:
             traceback.print_exc()
+            if locals().get('route') in ('export', 'export-folder'):
+                return self.send(500, {'error': '导出操作未能完成。', 'code': 'unexpected', 'detail': traceback.format_exc()})
             self.send(500, {'error': '操作失败，进度未切换：' + str(exc)})
 
     def project_action(self, route, b, p):
@@ -361,9 +426,25 @@ class Handler(BaseHTTPRequestHandler):
             from .subtitle_layout import layout
             return layout(p, b['id'], b['action'], b['values'])
         if route == 'add-cue':
-            return p.add_cue(b['episode'], b['row'], b.get('issue_id'))
+            return p.add_cue(b['episode'], b['row'], b.get('issue_id'), b.get('approve', False))
+        if route == 'review-add-gap':
+            return p.add_gap_draft(b['episode'], b['start_ms'], b['end_ms'])
+        if route == 'review-short-gaps':
+            return p.join_short_gaps(b['episode'])
+        if route == 'issue-candidate':
+            return p.save_issue_candidate(b['id'], b['values'])
+        if route == 'review-avoid-overlap':
+            return p.avoid_review_overlap(cue_id=b.get('cue_id'), issue_id=b.get('issue_id'),
+                                          start_ms=b['start_ms'], end_ms=b['end_ms'])
+        if route == 'review-trim-neighbor':
+            return p.trim_review_neighbor(neighbor_id=b['neighbor_id'], cue_id=b.get('cue_id'), issue_id=b.get('issue_id'))
+        if route == 'review-join-boundary':
+            return p.join_review_boundary(cue_id=b.get('cue_id'), issue_id=b.get('issue_id'),
+                                          neighbor_id=b['neighbor_id'], which=b['which'], target=b['target'])
         if route == 'undo':
             return p.undo()
+        if route == 'redo':
+            return p.redo()
         if route == 'apply-certain':
             return p.apply_certain_opinions(b['ids'])
         if route == 'merge-preview':
@@ -403,7 +484,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == 'episode-manage':
             return p.manage_episode(b['episode'], b['action'], b.get('reason', ''))
         if route == 'process':
-            return STATE.processor.start(p, b['episodes'], b.get('model', ''), b.get('download_model', 'small'))
+            return STATE.processor.start(p, b['episodes'], b.get('model', ''), b.get('download_model', 'small'),
+                                         skip_missing=b.get('skip_missing') is True)
         if route == 'acceleration-reset':
             if STATE.processor.active():raise UserError('请先暂停初查，再重新测速。')
             from .acceleration import profile_path
@@ -421,7 +503,8 @@ class Handler(BaseHTTPRequestHandler):
                 return export_ai(p, folder, b.get('full', False))
             if b['kind'] == 'backup':
                 return backup(p, folder, b.get('include_video', False))
-            return export_srt(p, folder, b.get('episodes'), b['kind'] == 'delivery')
+            return export_srt(p, folder, b.get('episodes'), b['kind'] == 'delivery',
+                              join_short_gaps=b.get('join_short_gaps') is True)
         if route == 'import':
             try:data=b['data'] if 'data' in b else read_json(b['path'])
             except ValueError as error:raise UserError('AI意见JSON无法解析，请检查文件是否完整且为UTF-8格式') from error
@@ -540,7 +623,9 @@ class Handler(BaseHTTPRequestHandler):
     def ai_extract(self, body):
         from .generation import ai_wrap_groups, has_generated, join_extracted_dialogue, require_generation
         from .ai_config import extract_lines
-        ep, lang = f"{int(body['episode']):02}", body['language']
+        ep, lang = normalize_episode(body['episode']), body['language']
+        if not ep:
+            raise UserError('请填写有效集数，如 38 或 38A。')
         if lang not in ('en', 'zh'):
             raise UserError('请选择中文或英文')
         with STATE.mutex:

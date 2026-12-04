@@ -1,6 +1,6 @@
 {
   "name": "subtitle-review-studio-desktop",
-  "version": "0.2.1",
+  "version": "1.0.0",
   "main": "main.cjs",
   "private": true
 }
