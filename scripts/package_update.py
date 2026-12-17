@@ -2,11 +2,21 @@
 import argparse
 import hashlib
 import json
+import re
 import tempfile
 import zipfile
 from pathlib import Path
 
 from release_files import release_version, stage_application, write_metadata
+
+
+def supports_update(base, target):
+    if not isinstance(base, str) or not re.fullmatch(r'\d+\.\d+\.\d+', base):
+        return False
+    installed = tuple(map(int, base.split('.')))
+    release = tuple(map(int, target.split('.')))
+    return (installed[0] == release[0] == 1 and installed <= release and
+            (installed[:2] == release[:2] or (base == '1.1.1' and target == '1.2.0') or (installed[:2] == (1, 0) and release[:2] == (1, 1))))
 
 
 def main():
@@ -18,8 +28,8 @@ def main():
     metadata = json.loads(args.base.read_text(encoding='utf-8-sig'))
     version = release_version()
     base = metadata.get('version', '')
-    if not metadata.get('offline') or not base.startswith('1.') or version.split('.')[:2] != base.split('.')[:2]:
-        parser.error('Use the full offline installation for this version family first')
+    if not metadata.get('offline') or not supports_update(base, version):
+        parser.error('This installation needs a compatible full offline package before applying the update')
     output.parent.mkdir(parents=True, exist_ok=True)
     instructions = f'''字幕工作室 v{version} · 轻量更新
 

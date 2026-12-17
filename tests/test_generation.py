@@ -4,10 +4,11 @@ import os
 import tempfile
 import threading
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
-from app.core import Project, UserError, parse_srt
+from app.core import Project, UserError, parse_srt, read_json
 from app import ai_config
 from app.generation import add_video, ai_wrap_lines, build_cues, confirm_lines, import_script, install_cues, parse_script
 from app.processing import Processor
@@ -26,6 +27,103 @@ def script_line(text):
 
 
 class GenerationTests(unittest.TestCase):
+    def test_invalid_replacement_script_preserves_extracted_and_manual_manuscripts(self):
+        import_script(self.p, self.script)
+        confirm_lines(self.p, '32', 'en', ['A manually revised subtitle.'])
+        before = copy.deepcopy(self.p.data)
+        file = self.p.root / 'project.json'
+        disk = file.read_bytes()
+        references = self.p.root / 'originals/references'
+        originals = {path.name: path.read_bytes() for path in references.iterdir()}
+        bad = self.root / 'invalid.txt'
+        for text, reason in [('This is an unrelated single line.', '未识别到有效集数标题'),
+                             ('EPISODE 01\nA scene without character dialogue.', '未识别到角色台词')]:
+            with self.subTest(reason=reason):
+                bad.write_text(text, encoding='utf-8')
+                with self.assertRaisesRegex(UserError, reason + r'.*原剧本与已提取或手改的文稿已完整保留'):
+                    import_script(self.p, bad)
+                self.assertEqual(self.p.data, before)
+                self.assertEqual(file.read_bytes(), disk)
+                self.assertEqual({path.name: path.read_bytes() for path in references.iterdir()}, originals)
+
+    def test_bilingual_episode_headings_and_annotated_speakers(self):
+        text = """Title
+第1–50集 中英对照 | Episodes 1–50
+第1集  EPISODE 1
+人物：VIOLET、CANDIDATE 1
+Characters: VIOLET and CANDIDATE 1
+屏幕画面：喷泉。
+On screen: a headline appears.
+VIOLET (V.O.)（看着羽毛）：前面十四个……
+VIOLET (V.O.) (watching the feather): The fourteen before me…
+CANDIDATE 1 (rolling her eyes): That's fourteen.
+第2集 | EP 2
+GATEKEEPER（打量她）：不戴狼耳朵不能进。
+GATEKEEPER: No wolf ears, no entry.
+"""
+        result = parse_script(text, 'test.txt')
+        self.assertEqual(list(result['episode_source']), ['01','02'])
+        self.assertEqual([(row['episode'],row['speaker'],row['language']) for row in result['lines']],
+                         [('01','VIOLET','zh'),('01','VIOLET','en'),('01','CANDIDATE 1','en'),
+                          ('02','GATEKEEPER','zh'),('02','GATEKEEPER','en')])
+        from app.script_context import episode_number
+        self.assertIsNone(episode_number('第2集 EPISODE 3'))
+
+    def test_copied_passage_with_joined_boundary_does_not_make_false_unmatched(self):
+        from app.generation import duplicate_unmatched_ids, matching_lines
+        from app.whisperx_match import match_lines
+
+        original = ['Noah!', 'Breakfast!', 'No time.', "I'm going to be late.", 'Bring me a core.',
+                    'and absorb it to strengthen your ability.']
+        pasted = original[:-1] + [original[-1] + original[0]] + original[1:]
+        lines = [script_line(text) for text in pasted]
+        self.assertEqual([line['text'] for line in matching_lines(lines)], original)
+        heard = transcript(' '.join(original))
+        for word in heard['segments'][0]['words']:
+            word['score'] = .95
+        rows, issues = match_lines(lines, heard['segments'][0]['words'], [], lambda *_: [], heard['duration'], {})
+        self.assertFalse(issues)
+        add_video(self.p, 32, self.media, 'en')
+        self.p.data['generation'] = {'lines':lines}
+        install_cues(self.p, '32', heard, prepared_rows=rows)
+        missing = {'id':'duplicate', 'episode':'32', 'kind':'文稿待定位', 'script_text':original[-1],
+                   'script_only_extra':True, 'timing_estimated':True, 'start_ms':9000, 'end_ms':10000}
+        self.p.data['issues'].extend([missing, dict(missing, id='genuine', script_text='A line genuinely not in the audio.')])
+        self.assertEqual(duplicate_unmatched_ids(self.p.data, {'32'}), {'duplicate'})
+        snapshot = self.p.snapshot()
+        self.assertEqual([item['issue_id'] for item in snapshot['delivery_checks'] if item.get('issue_id')], ['genuine'])
+
+    def test_bulk_unmatched_is_atomic_and_refuses_unlocated_adoption(self):
+        add_video(self.p, 32, self.media, 'en')
+        pieces = [dict(id=str(i),episode='32',start_ms=i*700,end_ms=i*700+500,kind='文稿待定位',
+                       script_text=f'Candidate {i}',script_only_extra=True,timing_estimated=(i == 3))
+                  for i in (1, 2, 3)]
+        self.p.data['issues'].extend(pieces)
+        with self.assertRaisesRegex(UserError,'未定位'):
+            self.p.adopt_unmatched(['1', '3'])
+        self.assertEqual(self.p.data['cues'], [])
+        self.assertFalse(any(item.get('resolved') for item in self.p.data['issues']))
+        self.p.adopt_unmatched(['1', '2'])
+        self.assertEqual(len(self.p.data['cues']),2)
+        self.p.undo()
+        self.assertEqual(self.p.data['cues'],[])
+        self.p.ignore_unmatched(['1', '3'])
+        self.assertEqual([item['id'] for item in self.p.data['issues'] if item.get('resolved')], ['1','3'])
+        self.p.undo()
+        self.assertFalse(any(item.get('resolved') for item in self.p.data['issues']))
+
+    def test_review_patch_matches_full_snapshot_for_affected_episode(self):
+        for ep in ('32','33'):
+            add_video(self.p, ep, self.media, 'en')
+            install_cues(self.p, ep, transcript('One subtitle.'))
+        cue = self.p.data['cues'][0]
+        self.p.edit([cue['id']], 'approve')
+        patch_data = self.p.review_patch({'32'})
+        full = self.p.snapshot()
+        for field in ('cues','issues','delivery_checks'):
+            self.assertEqual(patch_data[field],[item for item in full[field] if item.get('episode') == '32'])
+        self.assertEqual(patch_data['can_undo'],full['can_undo'])
+
     def test_local_alignment_exposes_unmatched_script_and_only_blocks_delivery_for_it(self):
         from app.review import valid_local_alignment
         from app.whisperx_match import match_lines
@@ -43,6 +141,7 @@ class GenerationTests(unittest.TestCase):
         errors = self.p.validate_export(delivery=True)
         self.assertEqual(len(errors), 1)
         self.assertIn('Goodbye.', errors[0])
+        self.assertTrue(self.p.snapshot()['issues'][0]['timing_estimated'])
         cue = self.p.data['cues'][0]
         self.assertTrue(valid_local_alignment(cue))
         cue['accepted']['start_ms'] += 1
@@ -314,9 +413,40 @@ class GenerationTests(unittest.TestCase):
         first, second = self.p.data['cues']
         self.assertEqual(first['accepted']['start_ms'], 120)
         self.assertEqual(second['accepted']['start_ms'], 1600)
-        self.assertIn('建议校准入点', second['note'])
+        self.assertEqual(second['note'], '')
+        self.assertTrue(any('建议校准入点' in item for item in self.p.snapshot()['cues'][1]['human_reasons']))
         self.assertTrue(first['time_adjustments'][0]['applied'])
         self.assertFalse(second['time_adjustments'][0]['applied'])
+        reason = second.pop('generated_reasons')[-1]
+        second['note'] = '人工备注；' + reason
+        legacy = self.p.snapshot()['cues'][1]
+        self.assertEqual(legacy['human_note'], '人工备注')
+        self.assertIn('本地音频检测：' + reason, legacy['human_reasons'])
+        self.p.edit([second['id']], 'editor', dict(text=second['accepted']['text'],
+                    start_input='00:00:01,600', end_input='00:00:02,500', note='新的人工备注'))
+        saved = self.p.snapshot()['cues'][1]
+        self.assertEqual(saved['human_note'], '新的人工备注')
+        self.assertIn('本地音频检测：' + reason, saved['human_reasons'])
+
+    def test_screening_edit_commits_clear_cues_and_keeps_conflicts_as_drafts(self):
+        add_video(self.p, 32, self.media, 'en')
+        heard = transcript('Hello there. Goodbye for now.')
+        install_cues(self.p, '32', heard)
+        first, second = self.p.data['cues']
+        self.p.edit([first['id'], second['id']], 'approve')
+        original = copy.deepcopy(first['accepted'])
+        self.p.edit([first['id']], 'screening-editor', dict(text='Hello again.', start_input='00:00:00,010',
+                    end_input='00:00:00,500', note=''))
+        self.assertEqual(first['accepted']['text'], 'Hello again.')
+        self.assertEqual(first['accepted']['start_ms'], 10)
+        self.assertIsNone(first['draft'])
+        self.p.undo()
+        first = self.p.by_id()[first['id']]
+        self.assertEqual(first['accepted'], original)
+        self.p.edit([first['id']], 'screening-editor', dict(text='Too long.', start_input='00:00:00,010',
+                    end_input='00:00:01,000', note=''))
+        self.assertEqual(first['accepted'], original)
+        self.assertEqual(first['draft']['text'], 'Too long.')
 
     def test_ai_wrap_repairs_sentence_and_article_breaks(self):
         bad = ['It owns the police, the', 'power, every screen in every home.']
@@ -410,6 +540,10 @@ class GenerationTests(unittest.TestCase):
         def execute(command, project, episode, **kwargs):
             device = command[command.index('--device') + 1]
             if '--recognition-output' in command:
+                job = project.data['jobs'][episode]
+                self.assertEqual(job['progress'], 20)
+                self.assertIn('加载识别模型', job['message'])
+                self.assertIn('1–2 分钟', job['message'])
                 attempts.append(('recognize', device))
                 Path(command[command.index('--recognition-output') + 1]).write_text('{}', encoding='utf-8')
                 self.assertIn('--cuda-alignment', command)
@@ -750,7 +884,6 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(self.p.data, original)
 
     def test_queue_continues_after_one_episode_fails_using_saved_transcript(self):
-        import wave
         from app.core import fingerprint
         import_script(self.p, self.script)
         for ep, words in [('32', "You're here."), ('33', 'Goodbye.')]:
@@ -770,6 +903,123 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(self.p.data['jobs']['32']['status'], 'failed')
         self.assertEqual(self.p.data['jobs']['33']['status'], 'done')
         self.assertEqual({c['episode'] for c in self.p.data['cues']}, {'33'})
+
+    def prepare_rematch(self):
+        add_video(self.p, 32, self.media, 'en')
+        install_cues(self.p, '32', transcript('Old subtitle.'))
+        cue = self.p.data['cues'][0]
+        self.p.edit([cue['id']], 'approve')
+        self.p.edit([cue['id']], 'editor', dict(text='An earlier draft.', start_input='00:00:00,000',
+                    end_input='00:00:00,600', note='人工试听记录'))
+        evidence = self.p.root / 'evidence/32'
+        evidence.mkdir()
+        with wave.open(str(evidence / 'audio.wav'), 'wb') as audio:
+            audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            audio.writeframes(bytes(64000))
+        (evidence / 'transcript.json').write_text(json.dumps(transcript('New subtitle.')), encoding='utf-8')
+        return Processor(threading.RLock())
+
+    @staticmethod
+    def windows_file_busy():
+        error = PermissionError('project is temporarily locked')
+        error.winerror = 5
+        return error
+
+    def test_project_save_retries_three_windows_sharing_failures(self):
+        live = self.p.root / 'project.json'
+        real_replace = os.replace
+        attempts = 0
+        def replace(source, dest):
+            nonlocal attempts
+            if dest == live:
+                attempts += 1
+                if attempts <= 2:
+                    raise self.windows_file_busy()
+                if attempts == 3:
+                    sharing_violation = OSError('sharing violation')
+                    sharing_violation.winerror = 32
+                    raise sharing_violation
+            return real_replace(source, dest)
+        with patch('app.core.os.replace', side_effect=replace), patch('app.core.time.sleep') as sleep:
+            self.p.data['name'] = 'Saved despite temporary lock'
+            self.p.save()
+        self.assertEqual(attempts, 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(read_json(live)['name'], 'Saved despite temporary lock')
+        self.assertFalse(list(self.p.root.rglob('*.tmp')))
+
+    def test_rematch_retries_final_commit_and_archives_original(self):
+        from app.generation import episode_versions, restore_episode_version
+
+        processor = self.prepare_rematch()
+        live = self.p.root / 'project.json'
+        before = read_json(live)
+        real_replace = os.replace
+        attempts = 0
+        def replace(source, dest):
+            nonlocal attempts
+            if dest == live and read_json(source)['history'][-1]['label'] == '归档旧字幕并完成重新匹配':
+                self.assertEqual(read_json(live)['cues'], before['cues'])
+                attempts += 1
+                if attempts < 4:
+                    raise self.windows_file_busy()
+            return real_replace(source, dest)
+        with (patch('app.core.os.replace', side_effect=replace), patch('app.core.time.sleep'),
+              patch('app.generation_jobs.detect_speech_regions', return_value=[])):
+            processor.start(self.p, ['32'], 'fixture-model', rematch=True)
+            processor.thread.join(timeout=8)
+        self.assertFalse(processor.active())
+        self.assertEqual(attempts, 4)
+        self.assertEqual(self.p.data['jobs']['32']['status'], 'done')
+        self.assertEqual(read_json(live)['cues'][0]['accepted']['text'], 'New subtitle.')
+        self.assertFalse(list(self.p.root.rglob('*.tmp')))
+        self.assertEqual(len(list((self.p.root / 'history').glob('字幕重跑前-*.json'))), 1)
+        version = episode_versions(self.p, '32')['versions'][0]
+        restore_episode_version(self.p, '32', version['id'])
+        self.assertEqual(self.p.data['cues'], before['cues'])
+
+    def test_rematch_keeps_original_when_final_commit_is_locked(self):
+        self.assert_rematch_preserves_original('commit')
+
+    def test_rematch_keeps_original_when_first_write_is_locked(self):
+        self.assert_rematch_preserves_original('start')
+
+    def test_rematch_keeps_original_when_cancelled_during_commit_retry(self):
+        self.assert_rematch_preserves_original('pause')
+
+    def assert_rematch_preserves_original(self, failure):
+        processor = self.prepare_rematch()
+        live = self.p.root / 'project.json'
+        before = read_json(live)
+        original = self.p.root / before['episodes']['32']['original_srt']
+        original_srt = original.read_bytes()
+        real_replace = os.replace
+        attempts = 0
+        def replace(source, dest):
+            nonlocal attempts
+            if dest == live and (failure == 'start' or read_json(source)['history'][-1]['label'] == '归档旧字幕并完成重新匹配'):
+                attempts += 1
+                if failure == 'pause':
+                    processor.stop.set()
+                raise self.windows_file_busy()
+            return real_replace(source, dest)
+        with (patch('app.core.os.replace', side_effect=replace), patch('app.core.time.sleep'),
+              patch('app.generation_jobs.detect_speech_regions', return_value=[])):
+            processor.start(self.p, ['32'], 'fixture-model', rematch=True)
+            processor.thread.join(timeout=8)
+        self.assertFalse(processor.active())
+        self.assertGreaterEqual(attempts, 1 if failure == 'pause' else 9)
+        self.assertEqual(self.p.data['cues'], before['cues'])
+        self.assertEqual(read_json(live)['cues'], before['cues'])
+        self.assertEqual(self.p.data['episodes']['32'], before['episodes']['32'])
+        self.assertEqual(read_json(live)['episodes']['32'], before['episodes']['32'])
+        self.assertEqual(original.read_bytes(), original_srt)
+        self.assertEqual(list((self.p.root / 'originals').glob('*.srt')), [original])
+        self.assertFalse(list(self.p.root.rglob('*.tmp')))
+        self.assertFalse(list((self.p.root / 'history').glob('字幕重跑前-*.json')))
+        job = self.p.data['jobs']['32']
+        self.assertEqual(job['status'], 'paused' if failure == 'pause' else 'failed')
+        self.assertIn('原字幕已完整保留', job['message'] if failure == 'pause' else job['error']['action'])
 
     def test_adapter_uses_configured_model_and_returns_text(self):
         import io

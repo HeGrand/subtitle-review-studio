@@ -55,3 +55,12 @@ class ReleasePackagingTests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('release_packager',ROOT/'scripts/package_release.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         module.LIMIT=1
         with self.assertRaises(ValueError):module.make_zip(Path(self.temp.name)/'large.zip',[],{'example':'too large'})
+
+    def test_code_update_supports_1_0_0_runtime_for_1_1_0(self):
+        code = ('from package_update import supports_update; '
+                'assert supports_update("1.1.1","1.2.0"); assert supports_update("1.0.0", "1.1.0"); '
+                'assert supports_update("1.1.0", "1.1.1"); '
+                'assert not supports_update("0.3.2", "1.1.0"); '
+                'assert not supports_update("1.2.0", "1.1.0")')
+        result = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT/'scripts', capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)

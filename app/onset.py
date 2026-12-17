@@ -53,6 +53,71 @@ def speech_regions(path):
     return [(r['start'] // 16, r['end'] // 16) for r in get_speech_timestamps(samples, options)]
 
 
+def quiet_onsets(path, rows):
+    """Yield conservative earlier in-points for newly aligned 16 kHz PCM cues."""
+    import numpy as np
+
+    try:
+        with wave.open(str(path), 'rb') as audio:
+            if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (16000, 1, 2):
+                return
+            samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype='<i2').astype(np.float32) / 32768
+    except (OSError, EOFError, wave.Error):
+        return
+
+    frame_ms, frame_samples = 10, 160
+    if len(samples) < 8 * frame_samples:
+        return
+    # Windowed-sinc bandpass. Compute it once for the episode using bundled NumPy.
+    taps = np.arange(-64, 65)
+    response = sum(sign * (2 * cutoff / 16000) * np.sinc(2 * cutoff * taps / 16000)
+                   for cutoff, sign in ((3400, 1), (300, -1))) * np.hamming(len(taps))
+    voice = np.convolve(samples, response.astype(np.float32), mode='same')
+    frames = voice[:len(voice) // frame_samples * frame_samples].reshape(-1, frame_samples)
+    energy = np.sqrt(np.mean(frames ** 2, axis=1))
+
+    previous_end = 0
+    for row in sorted(rows, key=lambda item: item['start_ms']):
+        start, end = row['start_ms'], row['end_ms']
+        limit = previous_end
+        previous_end = max(previous_end, end)
+        lower = max(limit, start - 250)
+        first = (lower + frame_ms - 1) // frame_ms
+        split = start // frame_ms
+        body = energy[split:min(split + 8, end // frame_ms)]
+        if split - first < 3 or len(body) < 3:
+            continue
+        # Prefer the local floor before the lookback. At the beginning of a clip,
+        # estimate it from the quieter portion of the available pre-onset frames.
+        floor_frames = energy[max(0, first - 32):first]
+        if len(floor_frames) < 6:
+            floor_frames = energy[max(0, first - 5):split]
+        if not len(floor_frames):
+            continue
+        floor = float(np.percentile(floor_frames, 35))
+        main = float(np.percentile(body, 65))
+        threshold = max(.0015, floor * 2.8, main * .045)
+        if main < threshold * 1.8 or not (body[:3] >= threshold).any():
+            continue
+
+        # Walk back from the aligned word, permitting a single 10 ms dip. One
+        # transient or several disconnected bursts cannot certify an onset.
+        earliest = None
+        run = quiet = 0
+        for index in range(split - 1, first - 1, -1):
+            if energy[index] >= threshold:
+                run += 1
+                if run >= 3:
+                    earliest = index
+            else:
+                quiet += 1
+                run = 0
+                if quiet > 1:
+                    break
+        if earliest is not None:
+            yield row, max(limit, earliest * frame_ms - 70)
+
+
 def preview(project, episode):
     media = project.data['episodes'].get(episode, {})
     path = safe_path(project.root, media['audio']) if media.get('audio') else None

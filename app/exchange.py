@@ -75,7 +75,10 @@ def package_zip(dest):
     return path
 
 
-def export_srt(project, folder, episodes=None, delivery=False, *, join_short_gaps=False):
+def export_srt(project, folder, episodes=None, delivery=False, *, join_short_gaps=False, layout=None):
+    layout = layout or ('auto' if delivery else 'keep')
+    if layout not in ('keep','auto','all'):
+        raise UserError('请选择正确的字幕换行方式。')
     episodes = episodes or sorted(project.data['episodes'], key=episode_order)
     errors = project.validate_export(episodes, delivery)
     if errors:
@@ -87,14 +90,14 @@ def export_srt(project, folder, episodes=None, delivery=False, *, join_short_gap
         files = []
         for ep in episodes:
             target = dest / (ep + '.srt')
-            write_text(target, project.srt_text(ep, join_short_gaps=join_short_gaps)[0])
+            write_text(target, project.srt_text(ep, join_short_gaps=join_short_gaps, layout=layout)[0])
             files.append(str(target))
         project.data['exports'].append(export_record)
         project.save()
         return {'directory': str(dest), 'files': files, 'episodes': len(files)}
     mapping = {}
     for ep in episodes:
-        text, mapping[ep] = project.srt_text(ep, join_short_gaps=join_short_gaps)
+        text, mapping[ep] = project.srt_text(ep, join_short_gaps=join_short_gaps, layout=layout)
         write_text(dest / 'srt' / (ep + '.srt'), text)
     atomic_json(dest / '稳定ID与导出序号.json', mapping)
     from .review import category

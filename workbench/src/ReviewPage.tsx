@@ -1,9 +1,10 @@
+import { bindings } from './Bindings';
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement, Ref } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDownToLine, ArrowLeft, Check, CircleAlert, Headphones, Plus, Redo2, Scissors, Trash2, Undo2, Video } from 'lucide-react';
-import { compareEpisodes } from './api';
+import { compareEpisodes, request } from './api';
 import type { Cue, Issue, Project, TimingSuggestion } from './api';
 import type { ExportProblem } from './ExportPage';
 import { groupDeliveryProblems, problemInEpisode } from './delivery';
@@ -13,9 +14,11 @@ import type { Tool } from './ToolsMenu';
 import { parseTime, ReviewWave, timecode } from './ReviewWave';
 import type { Boundary, NeighborRange, Playback, Range } from './ReviewWave';
 
-type Entry = Range & {kind: 'cue' | 'issue'; text: string; status: string; number?: number};
+type Entry = Range & {kind: 'cue' | 'issue'; text: string; status: string; number?: number; unlocated?: boolean};
 type Editor = {id: string; kind: 'cue' | 'issue'; text: string; start: string; end: string; note: string};
-type Filter = 'pending' | 'all' | 'issues' | 'approved' | 'deleted' | 'term' | 'incomplete' | 'candidate' | 'text_clear' | 'correction' | 'ai_corrected';
+type VersionedEditor = Editor & {editVersion: number};
+type Bookmark = {episode:string;ms:number;media:string;fps?:number|null};
+type Filter = 'review' | 'low' | 'pending' | 'all' | 'issues' | 'approved' | 'deleted' | 'term' | 'incomplete' | 'candidate' | 'text_clear' | 'correction' | 'ai_corrected';
 type ReturnPoint = {id: string; episode: string; filter: Filter; query: string; kind: string};
 export type ReviewGuard = {flush: () => Promise<boolean>; unsaved: () => boolean; episode: () => string};
 export type ReviewSaveStatus = 'saved' | 'pending' | 'saving' | 'failed';
@@ -25,7 +28,7 @@ const issueText = (item: Issue) => item.script_text || item.evidence_text || ite
 const cueRow = (cue: Cue) => cue.current ?? cue.draft ?? cue.accepted;
 const snapshotEditor = (cue: Cue): Editor => ({
   id:cue.id, kind:'cue', text:cueRow(cue).text, start:cue.draft_time_inputs?.start ?? timecode(cueRow(cue).start_ms),
-  end:cue.draft_time_inputs?.end ?? timecode(cueRow(cue).end_ms), note:cue.note ?? '',
+  end:cue.draft_time_inputs?.end ?? timecode(cueRow(cue).end_ms), note:cue.human_note ?? cue.note ?? '',
 });
 const snapshotCandidate = (issue: Issue): Editor => ({
   id:issue.id, kind:'issue', note:'',
@@ -41,26 +44,42 @@ function unmatchedReason(issue: Issue) {
 }
 const orderEntries = (left: Entry, right: Entry) => left.start - right.start || (left.number ?? 0) - (right.number ?? 0) || left.id.localeCompare(right.id);
 
-export function ReviewPage({project, initialEpisode, repairTarget, guard, write, disabled, openTool, openExport, repair, modalOpen, onSaveStatus}: {
+export function ReviewPage({round,completion,incomplete,openScreening,project, initialEpisode, repairTarget, guard, write, disabled, openTool, openExport, repair, modalOpen, onSaveStatus, screening = false}: {
   project: Project; initialEpisode: string; repairTarget?: ExportProblem; guard: Ref<ReviewGuard>;
   write: (route: string, body: object) => Promise<Mutation>;
   disabled: boolean; openTool: (tool: Tool, episode: string, cueId?: string) => void; openExport: () => void; modalOpen: boolean;
   repair: (problem: ExportProblem) => void;
   onSaveStatus: (status: ReviewSaveStatus) => void;
+  screening?: boolean;
+  round?:string[]; completion:{shown:boolean}; incomplete:boolean; openScreening:()=>void;
 }) {
   const episodes = useMemo(() => Object.keys(project.episodes).sort(compareEpisodes), [project.episodes]);
   const targetId = repairTarget?.cue_id ?? repairTarget?.issue_id;
   const [episode, setEpisode] = useState(() => {
     const ep = repairTarget?.episode ?? initialEpisode;
-    return episodes.includes(ep) ? ep : '';
+    return episodes.includes(ep) ? ep : screening ? episodes[0] ?? '' : '';
   });
-  const [filter, setFilter] = useState<Filter>(() => repairTarget?.cue_id ? 'all' : repairTarget?.issue_id ? 'issues' : 'pending');
+  const [bookmark,setBookmark] = useState<Bookmark>();
+  const rates=useRef(new Map<string,number>());
+  const pendingFrames=useRef<{ms:number;steps:number[]}|null>(null);
+  function stepFrame(dir:number,fps:number) {
+    const player=playback.current;
+    if(!player)return;
+    const step=1000/fps;
+    const frame=player.time()/step;
+    const index=dir<0 ? Math.ceil(frame-0.51/step)-1 : Math.floor(frame+0.51/step)+1;
+    player.seekTo(index*step);
+  }
+  const progressFlight = useRef(Promise.resolve());
+  const [filter, setFilter] = useState<Filter>(() => screening || repairTarget?.cue_id ? 'all' : repairTarget?.issue_id ? 'issues' : 'pending');
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('');
   const [selection, setSelection] = useState<{id: string; preview?: number} | null>(() => targetId ? {id:targetId} : null);
   const [returnPoint, setReturnPoint] = useState<ReturnPoint | null>(null);
   const [videoOpen, setVideoOpen] = useState(false);
   const [videoHost, setVideoHost] = useState<HTMLDivElement | null>(null);
+  const [playingCue, setPlayingCue] = useState<string>();
+  const lastPlaying = useRef<string>(undefined);
   const previewSequence = useRef(0);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [boundaryPreview, setBoundaryPreview] = useState<{id:string; which:Boundary; ms:number} | null>(null);
@@ -70,6 +89,8 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   const [saving, setSaving] = useState(false);
   const [choice, setChoice] = useState<string | null>(null);
   const [split, setSplit] = useState<{left:string; right:string; time:string} | null>(null);
+  const [listening,setListening] = useState(false);
+  const [across,setAcross] = useState(false);
   const [notice, setNotice] = useState('');
   useEffect(() => {
     if (!notice) return;
@@ -78,11 +99,19 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   },[notice]);
   const [bulk, setBulk] = useState<string[] | null>(null);
   const [bulkDelete, setBulkDelete] = useState(false);
+  const [noteOpen, setNoteOpen] = useState<string>();
+  const [optimistic, setOptimistic] = useState<Set<string>>(()=>new Set());
   const bulkAnchor = useRef<string>(undefined);
   const draftField = useRef<HTMLTextAreaElement>(null);
   const focusDraft = useRef<string | null>(null);
-  const dirty = useRef<Editor | null>(null);
+  const dirty = useRef<VersionedEditor | null>(null);
+  const editVersion = useRef(0);
   const saveFlight = useRef<Promise<boolean> | null>(null);
+  const actionFlight = useRef<Promise<void> | null>(null);
+  const historyFlight = useRef<Promise<void> | null>(null);
+  const decisionFlight = useRef<Promise<void> | null>(null);
+  const decisionEpoch = useRef(0);
+  const lastMediaEpisode = useRef<string>(undefined);
   const inAction = useRef(false);
   const transition = useRef(0);
   const activeBoundary = useRef<Boundary>('start');
@@ -93,6 +122,21 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   const counts = useMemo(()=>new Map(episodes.map(ep=>[
     ep,[...blockers.values()].filter(group=>problemInEpisode(group[0],ep,episodes)).length,
   ])),[episodes,blockers]);
+  const [prompt,setPrompt]=useState(false);
+  const scope=round ?? episodes;
+  const complete=!screening && !repairTarget && !incomplete && !disabled && !working && !saving &&
+    !editor && !optimistic.size && !error && !modalOpen && !choice && !split && !bulkDelete &&
+    Boolean(project.delivery_checks) && scope.length>0 &&
+    scope.every(id=>counts.get(id)===0 && project.cues.some(c=>c.episode===id));
+  useEffect(()=>{
+    if(!complete){setPrompt(false);return;}
+    if(completion.shown)return;
+    const timer=window.setTimeout(()=>{
+      if(decisionFlight.current || historyFlight.current || dirty.current || inAction.current)return;
+      playback.current?.pause();setListening(false);setPrompt(true);completion.shown=true;
+    },500);
+    return ()=>window.clearTimeout(timer);
+  },[complete,completion,project.revision]);
   const projectBlockers = [...blockers.values()].map(group=>group[0])
     .filter(problem=>!problem.cue_id && !problem.issue_id && problemInEpisode(problem,episode,episodes));
   const entries = useMemo(() => {
@@ -110,7 +154,8 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
       const end = item.candidate ? parseTime(item.candidate.end) : null;
       const valid = start !== null && end !== null && end > start;
       items.set(item.id,{kind:'issue',id:item.id,episode:item.episode,text:issueText(item) || '未匹配片段',
-        status:'待试听',start:valid ? start : item.start_ms,end:valid ? end : item.end_ms});
+        status:'待试听',unlocated:item.timing_estimated ?? item.message?.includes('此范围由相邻字幕定位'),
+        start:valid ? start : item.start_ms,end:valid ? end : item.end_ms});
     }
     return items;
   }, [project.cues,project.issues,blockers,targetId,repairTarget?.issue_id,filter === 'deleted']);
@@ -128,19 +173,21 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   },[project.issues]);
   const issueKinds = [...new Set([...kindsByEntry.values()].flatMap(item => [...item]))].sort();
   const visible = useMemo(() => [...entries.values()].filter(item => {
+    if (optimistic.has(item.id) && (item.kind === 'issue' || filter === 'pending' || filter === 'review')) return false;
     if (returnPoint && item.id === selection?.id) return true;
     const cue = cuesById.get(item.id);
     if (kind && !kindsByEntry.get(item.id)?.has(kind)) return false;
     if ((episode && item.episode !== episode && !(item.kind === 'issue' && !episodes.includes(item.episode))) ||
-        (query.trim() && ![item.text,cue?.note ?? '', '#' + (item.number ?? '')]
+        (query.trim() && ![item.text,cue?.human_note ?? cue?.note ?? '', '#' + (item.number ?? '')]
       .join(' ').toLowerCase().includes(query.trim().toLowerCase()))) return false;
+    if (filter === 'review' || filter === 'low') return cue?.quality_level === filter;
     if (filter === 'issues') return item.kind === 'issue';
     if (filter === 'all') return item.kind === 'cue';
     if (filter === 'approved') return cue?.status === 'approved' && !cue.draft;
     if (filter === 'deleted') return Boolean(cue && cueRow(cue).deleted);
     if (filter !== 'pending') return cue?.category === filter;
     return blockers.has(item.id);
-  }).sort((a,b)=>compareEpisodes(a.episode ?? '',b.episode ?? '')||orderEntries(a,b)),[entries,cuesById,episode,episodes,query,filter,kind,kindsByEntry,returnPoint,selection?.id,blockers]);
+  }).sort((a,b)=>compareEpisodes(a.episode ?? '',b.episode ?? '')||orderEntries(a,b)),[entries,cuesById,episode,episodes,query,filter,kind,kindsByEntry,returnPoint,selection?.id,blockers,optimistic]);
 
   const selected = (selection ? entries.get(selection.id) : undefined) ??
     (selection && selection.id === targetId ? undefined : visible[0]);
@@ -159,11 +206,15 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   const end = avoiding ? avoiding.end : dragging?.which === 'end' ? dragging.ms : editing ? parseTime(editing.end) : null;
   const validRange = start !== null && end !== null && start < end;
   const range = selected && validRange ? {...selected,start,end} : selected;
-  const selectedMedia = selected ? project.episodes[selected.episode] : undefined;
+  if (selected) lastMediaEpisode.current = selected.episode;
+  const mediaEpisode = screening ? episode : selected?.episode || episode || lastMediaEpisode.current;
+  const selectedMedia = mediaEpisode ? project.episodes[mediaEpisode] : undefined;
   const hasVideo = /\.(mp4|mkv|mov|avi|webm)$/i.test(selectedMedia?.media ?? '');
-  const captions = useMemo(() => videoOpen && hasVideo && selected
-    ? [...entries.values()].filter(item => item.episode === selected.episode && item.kind === 'cue')
-    : [], [entries,selected?.episode,videoOpen,hasVideo]);
+  const clips = useMemo(() => [...entries.values()].filter(item => item.episode === mediaEpisode &&
+    (item.kind === 'issue' || !cueRow(cuesById.get(item.id)!).deleted)), [entries,mediaEpisode,cuesById]);
+  const captions = useMemo(() => screening || (videoOpen && hasVideo)
+    ? clips.filter(item=>item.kind === 'cue').sort(orderEntries)
+    : [], [clips,videoOpen,hasVideo,screening]);
   const neighbors = useMemo(() => {
     if (!selected) return [];
     return project.cues.filter(other => other.episode === selected.episode && other.id !== selected.id)
@@ -238,13 +289,40 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   const virtual = useVirtualizer({count:visible.length,getScrollElement:()=>list.current,estimateSize:()=>58,
     getItemKey:index=>visible[index].id,overscan:8});
   const activeIndex = visible.findIndex(item => item.id === selected?.id);
-  const visibleCues = visible.filter(item => item.kind === 'cue' && !cueRow(cuesById.get(item.id)!).deleted);
-  const bulkIds = visibleCues.filter(item => bulk?.includes(item.id)).map(item => item.id);
-  useEffect(() => { if (activeIndex >= 0) virtual.scrollToIndex(activeIndex,{align:'auto'}); },[activeIndex,virtual]);
+  const selectable = visible.filter(item => item.kind === 'issue' || !cueRow(cuesById.get(item.id)!).deleted);
+  const checked = selectable.filter(item => bulk?.includes(item.id));
+  const bulkIds = checked.filter(item=>item.kind === 'cue').map(item=>item.id);
+  const bulkIssues = checked.filter(item=>item.kind === 'issue');
+  const followIndex = screening ? visible.findIndex(item=>item.id === playingCue) : -1;
+  useEffect(() => {
+    const index = followIndex >= 0 ? followIndex : activeIndex;
+    if (index >= 0) virtual.scrollToIndex(index,{align:'auto',behavior:followIndex >= 0 ? 'smooth' : 'auto'});
+  },[activeIndex,followIndex,virtual]);
+  useEffect(()=>{if (screening && bookmark) list.current?.focus({preventScroll:true});},[screening,bookmark?.episode]);
+  useEffect(()=>{
+    if(!screening || !bookmark || bookmark.fps!==undefined)return;
+    const probe=new AbortController();
+    const id=bookmark.episode;
+    const ready=(fps:number|null)=>{
+      if(probe.signal.aborted)return;
+      if(fps && bookmark.media)rates.current.set(bookmark.media,fps);
+      setBookmark(prev=>prev===bookmark ? {...prev,fps} : prev);
+      const queued=pendingFrames.current;
+      pendingFrames.current=null;
+      if(queued && queued.ms===playback.current?.time() && !inAction.current){
+        for(const dir of queued.steps)stepFrame(dir,fps||25);
+      }
+    };
+    const hit=rates.current.get(bookmark.media);
+    if(hit)ready(hit);
+    else void request<{fps:number|null}>('screening-rate',{project_id:project.project_id,episode:id},probe.signal)
+      .then(result=>ready(result.fps)).catch(()=>ready(null));
+    return ()=>{probe.abort();pendingFrames.current=null;};
+  },[screening,bookmark,project.project_id]);
   useEffect(() => { if (targetId) list.current?.focus({preventScroll:true}); },[targetId]);
   useEffect(() => {
-    onSaveStatus(saving || working ? 'saving' : editor ? (error ? 'failed' : 'pending') : 'saved');
-  },[editor,saving,working,error,onSaveStatus]);
+    onSaveStatus(saving || working || optimistic.size ? 'saving' : editor ? (error ? 'failed' : 'pending') : 'saved');
+  },[editor,saving,working,error,onSaveStatus,optimistic.size]);
 
   async function flush() {
     if (saveFlight.current) return saveFlight.current;
@@ -257,9 +335,10 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
           if (item.kind === 'issue') {
             await write('issue-candidate',{id:item.id,values:{text:item.text,start:item.start,end:item.end}});
           } else {
-            await write('edit',{ids:[item.id],action:'editor',values:{text:item.text,start_input:item.start,end_input:item.end,note:item.note}});
+            await write('edit',{ids:[item.id],action:screening ? 'screening-editor' : 'editor',
+              values:{text:item.text,start_input:item.start,end_input:item.end,note:item.note}});
           }
-          if (dirty.current === item) {
+          if (dirty.current?.editVersion === item.editVersion) {
             dirty.current = null;
             setEditor(null);
           }
@@ -276,20 +355,77 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     saveFlight.current = task;
     try { return await task; } finally { saveFlight.current = null; }
   }
+  useEffect(() => {
+    if (!screening || !editor || working || saving || disabled || dragging || error) return;
+    const timer = window.setTimeout(() => {if (!composing.current) void flush();},650);
+    return () => window.clearTimeout(timer);
+  },[screening,editor,working,saving,disabled,dragging,error]);
+  async function readBookmark(id:string,last=false) {
+    try {
+      return await request<Bookmark>('screening-info',{project_id:project.project_id,episode:id,last});
+    } catch {
+      setNotice('审片记录暂不可用，从片头开始。');
+      return {episode:id,ms:0,media:'',fps:null};
+    }
+  }
+  function remember() {
+    const player = playback.current;
+    if (!screening || !player || !bookmark?.media || bookmark.episode!==episode) return progressFlight.current;
+    const data={project_id:project.project_id,episode,media:bookmark.media,ms:player.time()};
+    progressFlight.current=progressFlight.current.then(async()=>{
+      try {await request('screening-position',data);}
+      catch {setNotice('未能保存审片位置，字幕不受影响。');}
+    });
+    return progressFlight.current;
+  }
+  useEffect(()=>{
+    if (!screening || bookmark) return;
+    let canceled=false;
+    void readBookmark(episode,true).then(value=>{
+      if (canceled) return;
+      setEpisode(value.episode);setBookmark(value);
+    });
+    return ()=>{canceled=true;};
+  },[screening,bookmark,episode]);
+  useEffect(()=>{
+    if (!screening || !bookmark) return;
+    let last=-1;
+    const timer=window.setInterval(()=>{
+      const current=playback.current?.time();
+      if (current!==undefined && last!==current && !inAction.current) {last=current;void remember();}
+    },3000);
+    return ()=>window.clearInterval(timer);
+  },[screening,bookmark]);
+  async function changeEpisode(id:string) {
+    if (!screening) {changeFilter(()=>setEpisode(id));return;}
+    if (!bookmark || id===episode || inAction.current || historyFlight.current) return;
+    inAction.current=true;setWorking(true);
+    playback.current?.pause();
+    try {
+      if (!await flush()) return;
+      await remember();
+      const next=await readBookmark(id);
+      setSelection(null);setPlayingCue(undefined);lastPlaying.current=undefined;
+      setEpisode(id);setBookmark(next);
+    } finally {inAction.current=false;setWorking(false);}
+  }
   useImperativeHandle(guard,()=>({
     flush: async () => {
+      stopListening();
+      while (historyFlight.current || decisionFlight.current) await (historyFlight.current ?? decisionFlight.current);
       if (inAction.current) { setError('正在写入此次操作，请稍后再试。'); return false; }
       if (!await flush()) return false;
       playback.current?.pause();
+      await remember();
       return true;
     },
-    unsaved: () => Boolean(dirty.current || inAction.current),
+    unsaved: () => Boolean(dirty.current || inAction.current || historyFlight.current || decisionFlight.current),
     episode: () => selected?.episode ?? episode,
   }));
-  async function change(action: () => void) {
-    if (inAction.current || modalOpen || choice) return;
+  async function change(action: () => void, pause = true) {
+    if (inAction.current || historyFlight.current || modalOpen || choice) return;
     const ticket = ++transition.current;
-    playback.current?.pause();
+    if (pause) playback.current?.pause();
     if (await flush() && ticket === transition.current && !inAction.current) {
       activeBoundary.current = 'start';
       action();
@@ -297,6 +433,13 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   }
   function select(item: Entry, audition = true) {
     if (inAction.current || modalOpen || choice) return;
+    if (screening) {
+      void change(() => {
+        if (audition) playback.current?.seekTo(item.start);
+        setSelection({id:item.id});
+      },false);
+      return;
+    }
     if (item.id === returnPoint?.id) { returnToOrigin(audition); return; }
     if (item.id === selected?.id) {
       if (audition) {
@@ -307,7 +450,40 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     }
     void change(() => setSelection({id:item.id, preview:audition ? ++previewSequence.current : undefined}));
   }
+  function followCursor(ms: number) {
+    if (!screening) return;
+    const active = range && selected?.kind === 'cue' && !deleting && range.start <= ms && ms < range.end ? selected.id :
+      captions.find(item=>item.id !== selected?.id && item.start <= ms && ms < item.end)?.id;
+    if (lastPlaying.current === active) return;
+    lastPlaying.current = active;
+    setPlayingCue(active);
+    if (active && !dirty.current && !inAction.current && !modalOpen && !dragging &&
+        !document.activeElement?.closest('.review-inspector input,.review-inspector textarea') &&
+        !document.querySelector('[role="dialog"],[role="menu"]')) setSelection({id:active});
+  }
+  function stopListening(message = '') {
+    if (!listening) return;
+    playback.current?.pause();
+    setListening(false);
+    setNotice(message);
+  }
+  useEffect(()=>{
+    if (!listening) return;
+    const stop = ()=>stopListening('连续听改已停止');
+    if (selected?.unlocated) {stopListening('未定位，请手动核对时间。');return;}
+    if (modalOpen || split || choice || bulkDelete || bulk || returnPoint) { stop();return; }
+    window.addEventListener('blur',stop);
+    return ()=>window.removeEventListener('blur',stop);
+  },[listening,modalOpen,split,choice,bulkDelete,bulk,returnPoint,selected?.unlocated]);
+  function startListening() {
+    if (!selected || activeIndex<0) return;
+    list.current?.focus({preventScroll:true});
+    setListening(true);
+    setNotice(selected.kind==='issue' ? '未匹配片段请手动采纳或确认不出字幕。' : bindings().pass+' 通过并试听下一条，'+bindings().play+' 暂停并退出连续听改。');
+    setSelection({id:selected.id,preview:++previewSequence.current});
+  }
   function changeFilter(action: () => void) {
+    stopListening();
     void change(() => {
       action();
       setReturnPoint(null);
@@ -315,10 +491,13 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     });
   }
   function update(patch: Partial<Editor>) {
-    if (!editing || inAction.current || disabled) return;
+    if (!editing || inAction.current || historyFlight.current || decisionFlight.current || disabled) return;
+    const current = dirty.current?.id === editing.id ? dirty.current : editing;
+    if (Object.entries(patch).every(([key,value])=>current[key as keyof Editor] === value)) return;
     focusDraft.current = null;
-    const next = {...(dirty.current?.id === editing.id ? dirty.current : editing),...patch};
+    const next = {...current,...patch,editVersion:++editVersion.current};
     if (!selection || selection.id !== editing.id) setSelection({id:editing.id});
+    if (error) setError('');
     dirty.current = next; setEditor(next);
   }
   function setBoundary(which: Boundary, ms: number) {
@@ -335,20 +514,31 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     event.preventDefault();
     setBoundary(which,current + (event.key === 'ArrowUp' ? 50 : -50));
   }
-  async function perform(route: string, body: object, done?: (data:Mutation) => void) {
-    if (inAction.current || disabled) return;
+  function perform(route: string, body: object, done?: (data:Mutation) => void) {
+    if (inAction.current || decisionFlight.current || disabled || (historyFlight.current && route !== 'undo' && route !== 'redo')) return;
     ++transition.current;
     inAction.current = true; setWorking(true);
-    try {
-      if (!await flush()) return;
-      const next = await write(route,body);
-      setError(''); done?.(next);
-    } catch (failure) { setError((failure as Error).message); }
-    finally { inAction.current = false; setWorking(false); }
+    const task = (async () => {
+      try {
+        if (!await flush()) return;
+        const next = await write(route,body);
+        setError(''); done?.(next);
+      } catch (failure) { setError((failure as Error).message); }
+      finally { actionFlight.current = null; inAction.current = false; setWorking(false); }
+    })();
+    actionFlight.current = task;
+    return task;
   }
   function approve() {
     if (deleting) { deleteCurrent(); return; }
     if (!canApprove || !cue) return;
+    if (!screening && !returnPoint) {
+      const values = dirty.current?.id === cue.id && editing ? {
+        editor:true,text:editing.text,start_input:editing.start,end_input:editing.end,note:editing.note,
+      } : undefined;
+      queueDecision('approve',[cue.id],{values});
+      return;
+    }
     const next = visible.find((item,index) => index > activeIndex && item.id !== cue.id);
     void perform('edit',{ids:[cue.id],action:'approve'},({project:updated}) => {
       if (returnPoint || updated.delivery_checks.some(problem=>problem.cue_id===cue.id)) return;
@@ -405,14 +595,14 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   function viewNeighbor(item: Range, audition = true) {
     const entry = entries.get(item.id);
     if (!selected || !entry) return;
-    if (item.id === selected.id || item.id === returnPoint?.id ||
+    if (screening || item.id === selected.id || item.id === returnPoint?.id ||
         (!returnPoint && filter === 'all' && visible.some(row => row.id === item.id))) {
       select(entry,audition);
       return;
     }
     const origin = {id:selected.id,episode,filter,query,kind};
     void change(() => {
-      setReturnPoint(previous => previous ?? origin);
+      if (!screening) setReturnPoint(previous => previous ?? origin);
       setSelection({id:item.id, preview:audition ? ++previewSequence.current : undefined});
     });
   }
@@ -438,8 +628,10 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     });
   }
   function useHistory(route: 'undo' | 'redo') {
-    if (route === 'undo' ? !project.can_undo && dirty.current?.kind !== 'cue' : !project.can_redo || dirty.current) return;
-    void perform(route,{},({project: updated}) => {
+    stopListening();
+    if (disabled) return;
+    const prior = historyFlight.current ?? decisionFlight.current ?? actionFlight.current;
+    const task = Promise.resolve(prior).then(() => perform(route,{},({project: updated}) => {
       if (focusDraft.current && !updated.cues.some(item => item.id === focusDraft.current)) {
         focusDraft.current = null;
         if (returnPoint) {
@@ -453,7 +645,9 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
           (!query.trim() || issueText(restored).toLowerCase().includes(query.trim().toLowerCase()))) {
         setSelection({id:restored.id});
       } else if (issue && !updated.issues.some(item => item.id === issue.id && item.pending_standalone)) advanceIssue(issue.id);
-    });
+    }));
+    historyFlight.current = task;
+    void task.finally(() => {if (historyFlight.current === task) historyFlight.current = null;});
   }
   function advanceIssue(id: string) {
     const position = visible.findIndex(item => item.id === id);
@@ -466,6 +660,7 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   function ignoreIssue() {
     const item = issue ?? linkedIssue;
     if (!item || choice !== item.id) return;
+    if (!linkedIssue) {queueDecision('ignore',[item.id]);return;}
     void perform('resolve',{id:item.id,kind:'issue',resolved:true,note:linkedIssue ? '人工确认已处理此疑点' : '人工确认不出字幕'},() => {
       setChoice(null);
       if (!linkedIssue) advanceIssue(item.id);
@@ -474,9 +669,56 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   const canAdopt = Boolean(issue && editing?.text.trim() && !timingError && !blockingOverlap && !disabled && !working);
   function adoptIssue() {
     if (!canAdopt || !issue || !editing || start === null || end === null) return;
-    playback.current?.pause();
-    void perform('add-cue',{episode:issue.episode,issue_id:issue.id,approve:true,
-      row:{text:editing.text.trim(),start_ms:start,end_ms:end}},() => advanceIssue(issue.id));
+    queueDecision('adopt',[issue.id],{row:{text:editing.text.trim(),start_ms:start,end_ms:end}});
+  }
+  function queueDecision(action: 'approve' | 'ignore' | 'adopt' | 'adopt-many', ids: string[], values: object = {}) {
+    if (disabled || inAction.current || historyFlight.current || ids.some(id=>optimistic.has(id))) return;
+    const revision = transition.current;
+    const generation = decisionEpoch.current;
+    const originalSelection = selected ? {id:selected.id} : null;
+    const originalReturn = returnPoint;
+    const unsaved = dirty.current && ids.includes(dirty.current.id) ? dirty.current : null;
+    if (unsaved) {dirty.current = null;setEditor(null);}
+    setChoice(null);
+    setError('');
+    setOptimistic(previous=>new Set([...previous,...ids]));
+    if (selected && ids.includes(selected.id)) {
+      playback.current?.pause();
+      const rest = [...visible.slice(activeIndex+1),...visible.slice(0,activeIndex)]
+        .filter(item=>!ids.includes(item.id) && !optimistic.has(item.id));
+      const next = listening ? rest.find(item=>item.episode===selected.episode) ?? (across && !episode ? rest[0] : undefined) : rest[0];
+      const auto = listening && !returnPoint && next && !next.unlocated;
+      if (listening && !auto) {
+        if (!episode && !next && selected.episode) setEpisode(selected.episode);
+        stopListening(next?.unlocated ? '已停在未定位片段，请手动核对时间。' : '本集当前筛选已听至末条，请核对剩余阻断。');
+      } else if (listening && next?.kind==='issue') setNotice('未匹配片段请手动采纳或确认不出字幕。');
+      setSelection(returnPoint ? {id:returnPoint.id} : next ? {id:next.id,preview:auto ? ++previewSequence.current : undefined} : null);
+      setReturnPoint(null);
+    }
+    const task = Promise.resolve(decisionFlight.current).then(async()=>{
+      if (decisionEpoch.current !== generation) return;
+      try {
+        if (saveFlight.current && !await saveFlight.current) throw Error('上一条草稿保存失败。');
+        await write('review-decision',{action,ids,...values});
+        setOptimistic(previous=>new Set([...previous].filter(id=>!ids.includes(id))));
+        setBulk(previous=>previous?.filter(id=>!ids.includes(id)) ?? null);
+        if (ids.length > 1) {
+          setNotice('已处理 '+ids.length+' 段，可按 Ctrl+Z 恢复。');
+        }
+      } catch (failure) {
+        playback.current?.pause();setListening(false);setNotice('');
+        decisionEpoch.current++;
+        setOptimistic(new Set());
+        if (transition.current === revision || unsaved) {
+          setSelection(originalSelection);
+          setReturnPoint(originalReturn);
+        }
+        if (unsaved) {dirty.current=unsaved;setEditor(unsaved);}
+        setError('这次处理未保存，已恢复条目。'+(failure as Error).message);
+      }
+    });
+    decisionFlight.current = task;
+    void task.finally(() => {if (decisionFlight.current === task) decisionFlight.current = null;});
   }
   function beginSplit() {
     if (!canSplit || !editing || start === null || end === null) return;
@@ -500,11 +742,11 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
       values:{left:split.left,right:split.right,boundary_ms:point}},() => setSplit(null));
   }
   function toggleBulk(id: string, shift: boolean) {
-    const at = visibleCues.findIndex(row => row.id === id);
+    const at = selectable.findIndex(row => row.id === id);
     if (at === -1) return;
-    const anchor = visibleCues.findIndex(row => row.id === bulkAnchor.current);
+    const anchor = selectable.findIndex(row => row.id === bulkAnchor.current);
     setBulk(previous => shift && anchor !== -1
-      ? [...new Set([...(previous ?? []),...visibleCues.slice(Math.min(at,anchor),Math.max(at,anchor)+1).map(row=>row.id)])]
+      ? [...new Set([...(previous ?? []),...selectable.slice(Math.min(at,anchor),Math.max(at,anchor)+1).map(row=>row.id)])]
       : previous?.includes(id) ? previous.filter(key => key !== id) : [...(previous ?? []),id]);
     bulkAnchor.current = id;
   }
@@ -520,7 +762,7 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
     playback.current?.pause();
     void perform('review-add-gap',{episode:selected.episode,start_ms:startMs,end_ms:endMs},({result}) => {
       focusDraft.current = String(result);
-      setReturnPoint(previous => previous ?? origin);
+      if (!screening) setReturnPoint(previous => previous ?? origin);
       setSelection({id:String(result)});
     });
   }
@@ -553,6 +795,10 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
       if (event.defaultPrevented || modalOpen || choice || split || bulkDelete || composing.current || event.isComposing || event.keyCode === 229 ||
           document.querySelector('[role="dialog"],dialog[open],[role="menu"]') ||
           element?.closest?.('button[aria-haspopup="menu"]')) return;
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'a' &&
+          element?.closest('.review-list-scroll') && (!element.matches('input') || element.matches('input[type=checkbox]'))) {
+        event.preventDefault();setBulk(selectable.map(item=>item.id));return;
+      }
       if (element?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"]')) {
         if (element === draftField.current && focusDraft.current === cue?.id && !dirty.current &&
             (event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
@@ -562,30 +808,53 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
         return;
       }
       if (event.altKey || event.shiftKey) return;
+      const keys=bindings();
+      const keyName=event.code==='Space' ? 'Space' : event.key.length===1 ? event.key.toUpperCase() : event.key;
+      if (listening && keyName === keys.pass && !event.ctrlKey && !event.metaKey) {
+        if (element?.closest('button,a,summary') && !element.closest('.review-row')) return;
+        event.preventDefault();
+        if (event.repeat) return;
+        if (issue || linkedIssue || !canApprove || activeIndex<0 || selected?.unlocated ||
+            cueBlockers?.some(problem=>problem.code==='format' || problem.code==='overlap')) {
+          setNotice('请先核对片段或修正阻断项，未自动通过。');
+          return;
+        }
+        approve();
+        return;
+      }
       if (event.key === 'Delete' && !event.ctrlKey && !event.metaKey) {
         if (canDelete) {event.preventDefault();if (!event.repeat) deleteCurrent();}
         return;
       }
       if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase();
-        if (key === 'a' && element?.closest('.review-list-scroll')) {
-          event.preventDefault();setBulk(visibleCues.map(item => item.id));return;
-        }
         if (!['z','y','s','b','enter'].includes(key)) return;
         event.preventDefault();
+        if (key === 'z' || key === 'y') {useHistory(key === 'z' ? 'undo' : 'redo');return;}
         if (event.repeat) return;
         if (key === 's') void flush();
         else if (key === 'b') beginSplit();
         else if (key === 'enter') { if (issue) adoptIssue(); else approve(); }
-        else useHistory(key === 'z' ? 'undo' : 'redo');
-      } else if (event.code === 'Space' && (!element?.closest?.('button,a') || element.closest('.real-review'))) {
+      } else if (keyName === keys.play && (!element?.closest?.('button,a') || element.closest('.real-review'))) {
         event.preventDefault(); if (!event.repeat) playback.current?.toggle();
       } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
         const next = activeIndex < 0 ? 0 : activeIndex + (event.key === 'ArrowUp' ? -1 : 1);
         const target = visible[next];
         if (target) {event.preventDefault();select(target);}
-      } else if (editing && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      } else if ((screening || editing) && (screening ? keyName===keys.back || keyName===keys.forward : event.key==='ArrowLeft' || event.key==='ArrowRight')) {
         event.preventDefault();
+        if (screening) {
+          const player = playback.current;
+          if (player) {
+            player.pause();
+            const dir=keyName===keys.back ? -1 : 1;
+            if(bookmark?.fps===undefined){
+              if(pendingFrames.current?.ms!==player.time())pendingFrames.current={ms:player.time(),steps:[]};
+              pendingFrames.current.steps.push(dir);
+            }else stepFrame(dir,bookmark.fps||25);
+          }
+          return;
+        }
         const boundary = activeBoundary.current;
         const value = boundary === 'start' ? start : end;
         if (value !== null) setBoundary(boundary,value + (event.key === 'ArrowLeft' ? -100 : 100));
@@ -612,18 +881,31 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
   if (project.issues.some(item=>item.in_scope===false && !item.excluded_by_user)) tools.push('outside');
   if (selectedEpisode) tools.push('add');
   if (selectedEpisode && project.mode === 'generation') tools.push('onset','gaps');
-  return <main className="real-review">
+  return <main className={'real-review'+(screening ? ' is-screening' : '')}>
     <div className="review-grid">
       <aside className="review-episodes" aria-label="听改集数">
         <h2>集数</h2>
-        <div>{['',...episodes].map(ep => <button key={ep} aria-pressed={episode === ep} onClick={() => changeFilter(() => setEpisode(ep))}>
-          {ep ? '第 ' + ep + ' 集' : '全部集数'}{ep && <span>{counts.get(ep) || 0}</span>}
+        <div>{(screening ? episodes : ['',...episodes]).map(ep => <button key={ep} aria-pressed={episode === ep} disabled={screening && (!bookmark || working)} onClick={() => void changeEpisode(ep)}>
+          {ep ? '第 ' + ep + ' 集' : '全部集数'}{ep && !screening && <span>{counts.get(ep) || 0}</span>}
         </button>)}</div>
-        <label>听改集数<select value={episode} onChange={event => {const ep = event.target.value;changeFilter(() => setEpisode(ep));}}>
-          <option value="">全部集数</option>{episodes.map(ep => <option key={ep} value={ep}>第 {ep} 集</option>)}</select></label>
+        <label>听改集数<select disabled={screening && (!bookmark || working)} value={episode} onChange={event => void changeEpisode(event.target.value)}>
+          {!screening && <option value="">全部集数</option>}{episodes.map(ep => <option key={ep} value={ep}>第 {ep} 集</option>)}</select></label>
       </aside>
-      <section className="review-list" aria-label="字幕与疑点">
-        <div className="review-list-top"><div className="section-heading"><h1>听改</h1><div className="actions">
+      {screening && <section className="screening-screen" aria-label="整集视频">
+        <header className="section-heading"><h1>审片</h1><small title="左右方向键暂停并步进">{bindings().back} / {bindings().forward} · {bookmark?.fps===undefined ? '读取帧率中' : bookmark.fps ? Number(bookmark.fps.toFixed(3))+' fps' : '40 ms'}</small><span>{episode ? '第 '+episode+' 集' : '请选择集数'}</span></header>
+        {hasVideo ? <div className="review-video-host" ref={setVideoHost}/> :
+          <p className="review-empty">本集未关联原视频。可先在生成页添加视频。</p>}
+      </section>}
+      <section className={'review-list'+(bulk !== null ? ' is-bulk' : '')} aria-label={screening ? '本集字幕' : '字幕与疑点'}>
+        {screening ? <div className="review-list-top"><h2>本集字幕</h2></div> : <div className="review-list-top"><div className="section-heading"><h1>听改</h1><div className="actions">
+          {bulk===null && (filter==='pending' || filter==='review' || filter==='issues') && <>
+            {!episode && !listening && <label style={{display:'flex',alignItems:'center',gap:4}}><input style={{width:15,height:15}} type="checkbox" checked={across} onChange={e=>setAcross(e.target.checked)}/>跨集</label>}
+            <button aria-pressed={listening} className={listening?'primary':''}
+              disabled={!listening && (!selected || activeIndex<0 || disabled || working || !!returnPoint || !!selected.unlocated)}
+              title={selected?.unlocated?'未定位片段须手动核对时间':'Enter 通过当前字幕，空格暂停'}
+              onClick={()=>listening ? stopListening('连续听改已停止') : startListening()}>
+              <Headphones size={15}/>{listening?'停止连续听改':'连续听改'}</button>
+          </>}
           {repairTarget && <button className="return-export" disabled={working || saving} onClick={openExport}><ArrowLeft size={15}/>返回导出</button>}
           <ToolsMenu label="更多听改工具" picks={tools} disabled={working || disabled} onPick={tool=>openTool(tool,selectedEpisode,cue?.id)}
             extra={{label:'本集一键贴合短空隙',disabled:!selectedEpisode,select:()=>void perform('review-short-gaps',
@@ -632,7 +914,7 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
           {repairTarget && !selected && <p className="review-reason" role="status">此条目已处理或无法定位，可返回导出重新检查。</p>}
           <div className="review-filter"><label>状态<select aria-label="字幕状态" value={filter} onChange={event => {
             const next = event.target.value as Filter; changeFilter(() => setFilter(next));
-          }}><option value="pending">具体疑点 / 草稿</option><option value="all">全部字幕</option><option value="issues">未匹配片段</option><option value="approved">已通过</option>
+          }}><option value="pending">具体疑点 / 草稿</option><option value="review">建议复核</option><option value="low">低风险</option><option value="all">全部字幕</option><option value="issues">未匹配片段</option><option value="approved">已通过</option>
             <option value="deleted">已删除</option><option value="term">术语集中确认</option><option value="incomplete">文字审查未完成</option>
             <option value="candidate">机器初查候选</option><option value="text_clear">文字未见具体问题</option>
             <option value="correction">确定修正待采用</option><option value="ai_corrected">AI 确定文字修正</option></select></label>
@@ -643,64 +925,76 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
             {issueKinds.map(type=><option key={type}>{type}</option>)}</select></label>
           <label className="review-search">搜索<input aria-label="搜索字幕" value={query} onChange={event => {
             ++transition.current;
-            setQuery(event.target.value);setReturnPoint(null);
+            stopListening();setQuery(event.target.value);setReturnPoint(null);
           }} placeholder="文字、备注或序号"/></label>
-            <button disabled={disabled || working} aria-pressed={bulk !== null} onClick={() => setBulk(bulk === null ? [] : null)}>批量处理</button>
+            {bulk === null && <button disabled={disabled || working} onClick={() => {bulkAnchor.current=undefined;setBulk([]);}}>批量处理</button>}
           </div>
-          {bulk !== null && <div className="actions review-bulk"><span>已选 {bulkIds.length} 条</span>
-              <button disabled={!visibleCues.length} onClick={() => setBulk(visibleCues.map(row => row.id))}>全选当前列表</button>
-              <button disabled={!visibleCues.length} onClick={() => setBulk(visibleCues.filter(row=>blockers.has(row.id)).map(row=>row.id))}>全选当前待审</button>
+          {bulk !== null && <div className="actions review-bulk"><span>已选 {checked.length} 条</span>
+              <button disabled={!selectable.length} onClick={() => setBulk(selectable.map(row => row.id))}>全选当前列表</button>
+              <button disabled={!selectable.length} onClick={() => setBulk(selectable.filter(row=>blockers.has(row.id)).map(row=>row.id))}>全选当前待审</button>
               <button disabled={!bulkIds.length || working || disabled} onClick={() => applyBulk('approve')}>通过所选</button>
               <button disabled={!bulkIds.length || working || disabled} onClick={() => applyBulk('certain')}>采用确定文字建议</button>
               <button disabled={!bulkIds.length || working || disabled} onClick={() => setBulkDelete(true)}>删除所选</button>
+              <button disabled={!bulkIssues.length || working || disabled} onClick={() => {
+                const ids=bulkIssues.map(item=>item.id);
+                queueDecision('ignore',ids);
+              }}>确认不出字幕</button>
+              <button disabled={!bulkIssues.length || bulkIssues.some(item=>item.unlocated || item.end <= item.start) || working || disabled}
+                onClick={()=>queueDecision('adopt-many',bulkIssues.map(item=>item.id))}>采纳所选片段</button>
+              {bulkIssues.some(item=>item.unlocated) && <span>未定位片段须逐条核对时间后采纳</span>}
+              <button className="review-bulk-exit" onClick={() => {bulkAnchor.current=undefined;setBulk(null);}}>退出批量</button>
           </div>}
-        </div>
+        </div>}
         {filter === 'pending' && projectBlockers.length > 0 && <div className="review-project-blockers">
           {projectBlockers.map(problem=><div className="review-project-blocker" key={problem.task_id ?? problem.message}>
             <span>{problem.message}</span>
             {problem.code !== 'scope' && <button disabled={disabled || working} onClick={()=>void change(()=>repair(problem))}>
               {problem.code === 'generation' ? '去生成' : '去处理'}</button>}
           </div>)}</div>}
-        <div className="review-list-head"><span>集数 / 时间</span><span>字幕</span><span>状态</span></div>
+        <div className="review-list-head">{bulk !== null && <span aria-label="多选"/>}<span>{screening ? '时间' : '集数 / 时间'}</span><span>字幕</span>{!screening && <span>状态</span>}</div>
         <div className="review-list-scroll" ref={list} role="listbox" tabIndex={0} aria-label="字幕列表"
           aria-activedescendant={virtual.getVirtualItems().some(item => item.index === activeIndex) ? 'cue-'+selected?.id : undefined}>
           {!visible.length && !(filter === 'pending' && projectBlockers.length) && <p className="review-empty">当前筛选没有字幕或疑点。</p>}
           <div style={{height:virtual.getTotalSize(),position:'relative'}}>{virtual.getVirtualItems().map(item => {
             const row = visible[item.index];
-            return entryMenu(row.id,<div ref={virtual.measureElement} data-index={item.index} id={'cue-'+row.id} role="option" aria-selected={row.id === selected?.id} data-bulk={bulk?.includes(row.id)}
+            return entryMenu(row.id,<div ref={virtual.measureElement} data-index={item.index} id={'cue-'+row.id} role="option" aria-selected={row.id === selected?.id} aria-current={row.id === playingCue ? 'true' : undefined} data-bulk={bulk?.includes(row.id)}
               aria-posinset={item.index+1} aria-setsize={visible.length} className="review-row" style={{transform:'translateY('+item.start+'px)'}}
-              onClick={event => {list.current?.focus({preventScroll:true});
-                if (event.ctrlKey || event.metaKey || event.shiftKey || (bulk !== null && row.kind === 'cue' && row.id !== returnPoint?.id)) toggleBulk(row.id,event.shiftKey);
-                else select(row);}}>
-              <span className="review-mono">{row.episode}{row.number ? ' / '+row.number : ''}<br/>{timecode(row.start)}</span><span>{row.text}</span><small>{row.status}</small>
+              onClick={() => {list.current?.focus({preventScroll:true});select(row);}}>
+              {bulk !== null && <span className="review-checkbox">{(row.kind === 'issue' || !cueRow(cuesById.get(row.id)!).deleted) &&
+                <input type="checkbox" aria-label={'勾选 '+(row.number ? '#'+row.number : row.text || '空白字幕')} checked={bulk.includes(row.id)} readOnly
+                  onClick={event=>{event.stopPropagation();toggleBulk(row.id,event.shiftKey);}}/>}</span>}
+              <span className="review-mono">{!screening && <>{row.episode}{row.number ? ' / '+row.number : ''}<br/></>}
+                {row.unlocated ? '未定位' : timecode(screening && row.id === range?.id ? range.start : row.start)}</span>
+              <span className="review-row-text">{screening && row.id === editing?.id ? editing.text : row.text}</span>{!screening && <small>{optimistic.has(row.id) ? '正在保存' : blockers.has(row.id) ? '交付阻断' : cuesById.get(row.id)?.quality_level === 'review' ? '建议复核' : cuesById.get(row.id)?.quality_level === 'low' ? '低风险' : row.status}</small>}
             </div>);
           })}</div>
         </div>
       </section>
       <aside className="review-inspector" aria-label="试听与修订">
-        <div className="section-heading"><div><h2>试听与修订</h2><p>{selected ? '第 '+selected.episode+' 集 · '+(selected.kind === 'issue' ? '未匹配片段' : '#'+(selected.number ?? '新增')) : '请选择字幕或片段'}</p></div>
-          <div className="actions"><button className="icon" title="撤销（Ctrl+Z）" aria-label="撤销" disabled={working || disabled || (!project.can_undo && editor?.kind !== 'cue')} onClick={() => useHistory('undo')}><Undo2 size={17}/></button>
-            <button className="icon" title="重做（Ctrl+Y）" aria-label="重做" disabled={working || disabled || !project.can_redo || Boolean(editor)} onClick={() => useHistory('redo')}><Redo2 size={17}/></button></div></div>
+        <div className="section-heading"><div><h2>{screening ? '快速修订' : '试听与修订'}</h2><p>{selected ? '第 '+selected.episode+' 集 · '+(selected.kind === 'issue' ? '未匹配片段' : '#'+(selected.number ?? '新增')) : '请选择字幕或片段'}</p></div>
+          <div className="actions"><button className="icon" title="撤销（Ctrl+Z）" aria-label="撤销" disabled={disabled || (!working && !project.can_undo && editor?.kind !== 'cue')} onClick={() => useHistory('undo')}><Undo2 size={17}/></button>
+            <button className="icon" title="重做（Ctrl+Y）" aria-label="重做" disabled={disabled || (!working && (!project.can_redo || Boolean(editor)))} onClick={() => useHistory('redo')}><Redo2 size={17}/></button></div></div>
         {returnPoint && <div className="review-return">
           <div><strong>正在临时调整 {selected?.number ? '#' + selected.number : '相邻字幕'}</strong>
             <p>试听后可通过此条，或保留草稿再返回。</p></div>
           <button disabled={working} onClick={()=>returnToOrigin()}><ArrowLeft size={15}/>改完返回原条目</button>
         </div>}
-        {hasVideo && <div className="review-preview-toggle"><button aria-pressed={videoOpen} onClick={() => {
+        {!screening && hasVideo && <div className="review-preview-toggle"><button aria-pressed={videoOpen} onClick={() => {
           playback.current?.pause(); setVideoOpen(!videoOpen);
         }}><Video size={16}/>原视频 + 字幕</button></div>}
-        <div className="review-video-host" ref={setVideoHost} hidden={!videoOpen || !hasVideo}/>
+        {!screening && <div className="review-video-host" ref={setVideoHost} hidden={!videoOpen || !hasVideo}/>}
         <div className="review-edit">
-          {cueBlockers?.some(problem=>!problem.issue_id) && <section className="issue-card" aria-label="交付阻塞原因">
+          {!screening && !cueBlockers && cue?.quality_reason && <p>{cue.quality_reason}</p>}
+          {!screening && cueBlockers?.some(problem=>!problem.issue_id) && <section className="issue-card" aria-label="交付阻塞原因">
             <h3>交付阻塞原因</h3>
             {cueBlockers.filter(problem=>!problem.issue_id).map(problem=><p key={problem.message}>{problem.message}</p>)}
           </section>}
-          {linkedIssue && !linkedIssue.resolved && <section className="issue-card" aria-label="交付待处理疑点">
+          {!screening && linkedIssue && !linkedIssue.resolved && <section className="issue-card" aria-label="交付待处理疑点">
             <h3>{linkedIssue.kind ?? '交付待处理疑点'}</h3>
             <p>{linkedIssue.message || repairTarget?.message}</p>
             <button disabled={working || disabled} onClick={() => setChoice(linkedIssue.id)}>确认疑点已处理</button>
           </section>}
-          {issue && <section className="issue-card" aria-label="未自动入轴原因">
+          {!screening && issue && <section className="issue-card" aria-label="未自动入轴原因">
             <div className="section-heading"><h3>未自动入轴原因</h3><button onClick={() => playback.current?.toggle()}><Headphones size={16}/>试听片段</button></div>
             <p>{unmatchedReason(issue)}</p>
           </section>}
@@ -708,32 +1002,24 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
             <div className="review-draft">
               <div className="section-heading"><label htmlFor="review-draft-text">{issue ? '候选台词' : '修订草稿'}</label>
                 {cue && !deleting && <button disabled={!canSplit} title="拆分字幕（Ctrl+B）" onClick={beginSplit}><Scissors size={14}/>拆分字幕</button>}</div>
-              <textarea id="review-draft-text" ref={draftField} value={editing.text} disabled={working || disabled} onChange={event => update({text:event.target.value})}/>
+              <textarea id="review-draft-text" ref={draftField} value={editing.text} disabled={working || disabled || optimistic.size > 0} onChange={event => update({text:event.target.value})}/>
               <output className={Array.from(editing.text).length > 44 ? 'draft-length exceeds' : 'draft-length'}>{Array.from(editing.text).length} / 44</output>
             </div>
-            <div className="review-time-fields">{(['start','end'] as const).map(which => {
+            {!screening && <div className="review-time-fields">{(['start','end'] as const).map(which => {
               const label = (issue ? '候选' : '') + (which === 'start' ? '入点' : '出点');
               const join = joinInfo(which);
               return <label key={which}>{label}
-              <input aria-label={label} className="review-mono" value={avoiding ? timecode(avoiding[which]) : dragging?.which === which ? timecode(dragging.ms) : editing[which]} disabled={working || disabled}
+              <input aria-label={label} className="review-mono" value={avoiding ? timecode(avoiding[which]) : dragging?.which === which ? timecode(dragging.ms) : editing[which]} disabled={working || disabled || optimistic.size > 0}
                 title="↑ 延后 0.05 秒，↓ 提前 0.05 秒" onKeyDown={event=>nudgeTimeField(event,which)}
                 onFocus={() => {activeBoundary.current=which;}} onChange={event => update({[which]:event.target.value})}/>
                 <span className="join-boundary" title={join.reason || (join.target === undefined ? undefined : timecode(join.target))}>
                   <button type="button" disabled={working || disabled || Boolean(dragging) || Boolean(join.reason)}
                     onClick={() => void joinBoundary(which)}>{which === 'start' ? '接上条出点' : '接下条入点'}</button>
                 </span>
-            </label>;})}</div>
-            {suggestions.map(item => <div className="timing-suggestion" key={item.field}>
-              <div><p>{item.reason}</p><span className="review-mono">{timecode(item.from)} → {timecode(item.to)}</span></div>
-              {!item.applied && <button disabled={working || timingError} onClick={()=>previewTimingSuggestion(item)}>试听建议时间</button>}
-              <button disabled={item.applied || working || disabled || timingError} onClick={() => void applyTimingSuggestion(item)}>
-                {item.applied ? <><Check size={14}/>已应用</> : item.field === 'start_ms' ? '应用建议入点' : '应用建议出点'}
-              </button>
-              {!item.applied && item.field === 'start_ms' && cue && <button disabled={!canApprove || Boolean(editor)}
-                onClick={()=>void perform('edit',{ids:[cue.id],action:'approve',values:{onset_target:item.to}},()=>advanceIssue(cue.id))}>采纳并通过</button>}
-            </div>)}
+            </label>;})}</div>}
             {timingError && <p className="review-reason" role="status">请检查时间格式，出点须晚于入点且位于片长内。</p>}
-            {overlap.length > 0 && <section className="review-overlap" aria-label="时间重叠">
+            {screening && overlap.length > 0 && <p className="review-reason" role="status">有时间重叠，请在时间轴调整抓手。</p>}
+            {!screening && overlap.length > 0 && <section className="review-overlap" aria-label="时间重叠">
               <div className="overlap-summary"><CircleAlert size={16}/><span>与相邻字幕时间重叠</span>
                 <button disabled={!canAvoid || disabled || working || Boolean(dragging)} onClick={() => void avoidOverlap()}>自动避让</button></div>
               <div className="overlap-list">{[...conflictGroups.values()].map(group => {
@@ -753,13 +1039,25 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
               {!canAvoid && <p>{containedBy ? '当前范围完全在 '+containedBy.label+' 之内，请查看或手动调整。'
                 : interior ? '冲突落在当前范围中间，请试听后选择保留哪一侧。' : '无法留出至少 0.3 秒，请查看相邻字幕后手动调整。'}</p>}
             </section>}
-            {!issue && <label>备注<textarea rows={2} value={editing.note} disabled={working || disabled} onChange={event => update({note:event.target.value})}/></label>}
-            <details className="issue-card review-original" key={editing.id}><summary>原始信息与 AI 意见
+            {!screening && !issue && (editing.note.trim() || noteOpen === editing.id
+              ? <label>备注<textarea rows={2} value={editing.note} disabled={working || disabled || optimistic.size > 0} onChange={event => update({note:event.target.value})}/></label>
+              : <button type="button" className="ghost review-add-note" onClick={()=>setNoteOpen(editing.id)}><Plus size={14}/>添加备注</button>)}
+            {!screening && <details className="issue-card review-original" key={editing.id}><summary>原始信息与 AI 意见
               {hasReviewReasons && <span className="review-info-badge">有疑点</span>}
               {opinionCount > 0 && <span className="review-info-badge">{opinionCount} 条 AI 意见</span>}
             </summary>
               <div className="review-original-body">
-              {cue?.human_reasons?.map((reason,index)=><p className="review-reason" key={index}>{reason}</p>)}
+              {cue?.human_reasons?.filter(reason=>!reason.startsWith('本条备注：') &&
+                !suggestions.some(item=>reason.startsWith('本地音频检测：'+item.reason+'：'))).map((reason,index)=><p className="review-reason" key={index}>{reason}</p>)}
+              {suggestions.map(item => <div className="timing-suggestion" key={item.field}>
+                <div><p>{item.reason}</p><span className="review-mono">{timecode(item.from)} → {timecode(item.to)}</span></div>
+                {!item.applied && <button disabled={working || timingError} onClick={()=>previewTimingSuggestion(item)}>试听建议时间</button>}
+                <button disabled={item.applied || working || disabled || timingError} onClick={() => void applyTimingSuggestion(item)}>
+                  {item.applied ? <><Check size={14}/>已应用</> : item.field === 'start_ms' ? '应用建议入点' : '应用建议出点'}
+                </button>
+                {!item.applied && item.field === 'start_ms' && cue && <button disabled={!canApprove || Boolean(editor)}
+                  onClick={()=>void perform('edit',{ids:[cue.id],action:'approve',values:{onset_target:item.to}},()=>advanceIssue(cue.id))}>采纳并通过</button>}
+              </div>)}
               <dl>
                 <dt>原台词</dt><dd>{issue?.script_text || source?.script_excerpt || '—'}</dd>
                 <dt>机器识别</dt><dd>{issue?.evidence_text || issue?.recognized || (!issue?.script_text ? issue?.text : undefined) || source?.asr_text || '—'}</dd>
@@ -784,7 +1082,7 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
                   onClick={() => void perform('subtitle-layout',{id:cue.id,action:'resegment',values:{opinion:index}})}>采用 AI 断句建议</button> : null}
               </div>;})}
               </div>
-            </details>
+            </details>}
           </>}
           {error && <div className="review-reason error" role="alert"><CircleAlert size={15}/><span>{error}</span></div>}
         </div>
@@ -799,21 +1097,31 @@ export function ReviewPage({project, initialEpisode, repairTarget, guard, write,
             {!deleting && <button className="primary" disabled={!canApprove} title="通过此条（Ctrl+Enter）" onClick={approve}><Check size={16}/>通过此条</button>}</>}
           {issue && <><button disabled={working || disabled} title="适用于杂音或画面已自带字幕的片段" onClick={() => setChoice(issue.id)}>确认不出字幕</button>
             <button className="primary" disabled={!canAdopt} title="采纳为字幕（Ctrl+Enter）" onClick={adoptIssue}><Plus size={16}/>采纳为字幕</button></>}
-          {!selected && ![...blockers.values()].some(group=>problemInEpisode(group[0],episode,episodes)) &&
+          {!screening && !selected && ![...blockers.values()].some(group=>problemInEpisode(group[0],episode,episodes)) &&
             <button onClick={openExport}><ArrowDownToLine size={16}/>前往导出</button>}
         </footer>
       </aside>
     </div>
     {notice && <p role="status" className="review-operation-notice">{notice}</p>}
-    <ReviewWave project={project.project_id} target={range} episode={selectedMedia} neighbors={neighbors}
+    {(!screening || (bookmark && (!hasVideo || videoHost))) && <ReviewWave resumeMs={bookmark?.ms} project={project.project_id} target={range} episode={selectedMedia} neighbors={neighbors}
       openNeighbor={item => { if (entries.has(item.id)) viewNeighbor(item); }}
-      clips={[...entries.values()].filter(item => item.episode === selected?.episode)}
+      clips={clips}
       openClip={viewNeighbor} wrapClip={(id,trigger)=>entryMenu(id,trigger,true)} addGap={addGap}
       previousEnd={previousEnd} nextStart={nextStart}
-      playback={playback} apply={editing ? setBoundary : undefined} boundaryDisabled={disabled || working || deleting} preview={selection?.preview}
+      playback={playback} apply={editing ? setBoundary : undefined} boundaryDisabled={disabled || working || deleting || optimistic.size > 0} preview={selection?.preview}
       onBoundaryPreview={setBoundaryPreview}
-      videoHost={videoOpen && hasVideo ? videoHost : null} captions={captions}
-      draftCaption={editing ? editing.text : undefined}/>
+      videoHost={(screening || videoOpen) && hasVideo ? videoHost : null} captions={captions}
+      onUserPause={()=>stopListening('已暂停，连续听改已停止')} continuous={screening} episodeId={mediaEpisode} onCursor={screening ? followCursor : undefined}
+      extraControls={screening ? <button className="primary" disabled={working || saving} onClick={openExport}><ArrowDownToLine size={16}/>前往导出</button> : undefined}
+      draftCaption={editing ? editing.text : undefined}/>}
+    <Dialog.Root open={prompt && complete} onOpenChange={setPrompt}>
+      <Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="dialog">
+        <Dialog.Title>本轮 {scope.length} 集具体疑点已处理</Dialog.Title>
+        <Dialog.Description>第 {scope.join('、')} 集已通过当前检查。可开始整集审片，也可留在听改继续检查。</Dialog.Description>
+        <div className="actions"><Dialog.Close asChild><button>留在听改</button></Dialog.Close>
+          <button className="primary" onClick={()=>{setPrompt(false);openScreening();}}>去审片</button></div>
+      </Dialog.Content></Dialog.Portal>
+    </Dialog.Root>
     <Dialog.Root open={bulkDelete} onOpenChange={open=>{if(!working)setBulkDelete(open);}}>
       <Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="dialog">
         <Dialog.Title>删除所选 {bulkIds.length} 条字幕</Dialog.Title>

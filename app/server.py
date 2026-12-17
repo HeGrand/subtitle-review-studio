@@ -265,6 +265,25 @@ class Handler(BaseHTTPRequestHandler):
             route = urllib.parse.urlsplit(self.path).path.removeprefix('/api/')
             with STATE.mutex:
                 STATE.client_check(self.headers.get('X-Client'))
+            if route == 'environment-check':
+                from .selfcheck import inspect
+                with STATE.mutex:
+                    root = STATE.project.root if STATE.project else None
+                model = body.get('model') or next(iter(models_available()), '')
+                return self.send(200, {'checks': inspect(model,root)})
+            if route in ('screening-info','screening-position','screening-rate'):
+                from .screening import remember, resume, frame_rate
+                with STATE.mutex:
+                    p = STATE.project
+                    if not p or p.data['project_id'] != body.get('project_id'):
+                        raise UserError('审片项目已切换。')
+                    if route == 'screening-position':
+                        return self.send(200,remember(p,body['episode'],body['media'],body['ms']))
+                    if route == 'screening-info':
+                        return self.send(200,resume(p,body['episode'],body.get('last') is True))
+                    item = dict(p.data['episodes'].get(body['episode'], {}))
+                # Never hold the project mutex over decoder import or media probing.
+                return self.send(200,{'fps': frame_rate(item)})
             if route == 'ai-config-save':
                 from .ai_config import save_config
                 with STATE.mutex:
@@ -346,7 +365,13 @@ class Handler(BaseHTTPRequestHandler):
                         p.save()
                     raise
                 response = {'ok': True, 'result': result}
-                if body.get('return_project') and route in ('edit', 'undo', 'redo', 'add-cue', 'resolve', 'issue-candidate',
+                if route == 'review-decision' and body.get('return_project'):
+                    patch = p.review_patch(set(result['episodes']))
+                    if patch is None:
+                        response['project'] = p.snapshot()
+                    else:
+                        response['patch'] = patch
+                if body.get('return_project') and route in ('edit', 'undo', 'redo', 'add-cue', 'resolve', 'issue-candidate', 'ignore-unmatched',
                                                             'review-avoid-overlap', 'review-trim-neighbor', 'review-join-boundary',
                                                             'subtitle-layout', 'review-short-gaps', 'review-add-gap', 'apply-certain'):
                     response['project'] = p.snapshot()
@@ -377,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
             generation.require_generation(p)
             if route == 'generation-script':
                 return generation.import_script(p, b['path'])
+            if route == 'generation-confirm-batch':
+                return generation.confirm_batch(p, b['items'])
             if route == 'generation-confirm':
                 return generation.confirm_lines(p, b['episode'], b['language'], b['lines'])
             if route == 'generation-mark-lines':
@@ -413,6 +440,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not bounds[0] <= value <= bounds[1]:
                         raise UserError('断句设置超出允许范围')
                 settings = {k: float(values[k]) if k == 'max_cue_seconds' else int(values[k]) for k in limits}
+                quiet_onset = values.get('quiet_onset', p.data.get('generation', {}).get('settings', {}).get('quiet_onset', True))
+                if type(quiet_onset) is not bool:
+                    raise UserError('轻声起音设置应为开启或关闭。')
+                settings['quiet_onset'] = quiet_onset
                 p.data.setdefault('generation', {})['settings'] = settings
                 p.commit('修改生成断句设置')
                 return
@@ -483,9 +514,25 @@ class Handler(BaseHTTPRequestHandler):
             return p.relink(b['episode'], b['path'], b.get('kind', 'media'))
         if route == 'episode-manage':
             return p.manage_episode(b['episode'], b['action'], b.get('reason', ''))
+        if route == 'quality-eval':
+            from .quality_eval import compare
+            from .core import parse_srt, accepted
+            ep = b['episode']
+            if not ep or ep not in p.data['episodes']:
+                raise UserError('请先选择要评测的集数')
+            rows = sorted((accepted(c) for c in p.data['cues'] if c['episode']==ep and not accepted(c)['deleted']),
+                          key=lambda row:row['start_ms'])
+            reference, warnings = parse_srt(b['reference'])
+            report = compare([dict(row, source_number=i) for i,row in enumerate(rows,1)], reference,
+                             p.snapshot()['quality'][ep]['manual_review'])
+            return dict(report, warnings=warnings)
         if route == 'process':
+            if b.get('require_lines'):
+                available = {(x['episode'], x['language']) for x in p.data.get('generation', {}).get('lines', []) if x['text'].strip()}
+                if any((ep, p.data['episodes'][ep]['generation_language']) not in available for ep in b['episodes']):
+                    raise UserError('所选文稿已变化，请检查后重试。')
             return STATE.processor.start(p, b['episodes'], b.get('model', ''), b.get('download_model', 'small'),
-                                         skip_missing=b.get('skip_missing') is True)
+                                         skip_missing=b.get('skip_missing') is True, rematch=b.get('rematch') is True)
         if route == 'acceleration-reset':
             if STATE.processor.active():raise UserError('请先暂停初查，再重新测速。')
             from .acceleration import profile_path
@@ -504,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
             if b['kind'] == 'backup':
                 return backup(p, folder, b.get('include_video', False))
             return export_srt(p, folder, b.get('episodes'), b['kind'] == 'delivery',
-                              join_short_gaps=b.get('join_short_gaps') is True)
+                              join_short_gaps=b.get('join_short_gaps') is True, layout=b.get('layout'))
         if route == 'import':
             try:data=b['data'] if 'data' in b else read_json(b['path'])
             except ValueError as error:raise UserError('AI意见JSON无法解析，请检查文件是否完整且为UTF-8格式') from error
@@ -512,6 +559,26 @@ class Handler(BaseHTTPRequestHandler):
             return import_opinions(p,data)
         if route == 'legacy':
             return p.import_legacy(b['folder'], b['progress'])
+        if route == 'ignore-unmatched':
+            return p.ignore_unmatched(b['ids'])
+        if route == 'review-decision':
+            action, ids = b['action'], b['ids']
+            if not isinstance(ids, list) or not ids or any(not isinstance(key, str) for key in ids):
+                raise UserError('请选择要处理的条目。')
+            selected = set(ids)
+            items = p.data['cues'] if action == 'approve' else p.data['issues']
+            episodes = {item['episode'] for item in items if item['id'] in selected}
+            if action == 'approve' and len(ids) == 1:
+                p.edit(ids, 'approve', b.get('values'))
+            elif action == 'ignore':
+                p.ignore_unmatched(ids)
+            elif action == 'adopt' and len(ids) == 1 and len(episodes) == 1:
+                p.add_cue(next(iter(episodes)), b['row'], ids[0], True)
+            elif action == 'adopt-many':
+                p.adopt_unmatched(ids)
+            else:
+                raise UserError('未找到可执行的听改操作。')
+            return {'episodes': sorted(episodes)}
         if route == 'resolve':
             items = p.data['opinion_conflicts'] if b['kind'] == 'conflict' else p.data.get('review_tasks', []) if b['kind'] == 'task' else p.data['issues']
             item = next((x for x in items if x['id'] == b['id']), None)
@@ -651,11 +718,18 @@ class Handler(BaseHTTPRequestHandler):
                       'source': {'path': str(reference['text_file']).replace('\\', '/'), 'line': x['line'], 'end_line': x['end_line'],
                                  'text': '\\n'.join(by_line[n] for n in range(x['line'], x['end_line'] + 1))}}
                      for x, group in zip(result, groups) for text in group]
-            g = p.data['generation']
-            g['lines'] = [x for x in g['lines'] if not (x['episode'] == ep and x['language'] == lang)] + lines
-            g['edited_lines'] = [key for key in g.get('edited_lines', []) if key != ep + ':' + lang]
-            g.get('line_confirmations', {}).pop(ep + ':' + lang, None)
-            p.commit('AI 提取并断句，等待确认台词')
+            if not lines or not all(line['text'].strip() for line in lines):
+                raise UserError('AI 未返回有效台词，原文稿已保留。')
+            previous = copy.deepcopy(p.data)
+            try:
+                g = p.data['generation']
+                g['lines'] = [x for x in g['lines'] if not (x['episode'] == ep and x['language'] == lang)] + lines
+                g['edited_lines'] = [key for key in g.get('edited_lines', []) if key != ep + ':' + lang]
+                g.get('line_confirmations', {}).pop(ep + ':' + lang, None)
+                p.commit('AI 提取并断句，等待确认台词')
+            except Exception:
+                p.data = previous
+                raise
             return {'lines': len(lines), 'fallback': fallback}
 
 

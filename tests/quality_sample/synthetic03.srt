@@ -1,0 +1,7 @@
+1
+00:00:00,100 --> 00:00:01,900
+The station lights went out again.
+
+2
+00:00:02,700 --> 00:00:04,450
+Did anyone check the service door?

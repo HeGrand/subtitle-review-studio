@@ -136,6 +136,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any(i['kind']=='识别不确定' for i in issues))
         self.assertEqual(self.p.data['cues'][0]['accepted']['deleted'],False)
 
+    def test_batch_pairing_ignores_video_version_suffixes(self):
+        media = self.tmp / 'versioned-media'
+        media.mkdir()
+        for name in ('04V2.mp4', '04_V3.mp4', '38A-v2.mp4', 'V2.mp4', '07-08V2.mp4'):
+            (media / name).write_bytes(b'fixture')
+        result = scan_pairs(media)
+        self.assertEqual([pair['episode'] for pair in result['pairs']], ['04', '38A'])
+        self.assertEqual(len(result['pairs'][0]['media']), 2)
+        self.assertEqual({Path(row['path']).name for row in result['unassigned']}, {'V2.mp4', '07-08V2.mp4'})
+
     def test_invalid_timing_draft_is_preserved_then_can_be_fixed(self):
         c=self.p.data['cues'][0]
         self.p.edit([c['id']],'editor',{'text':'Saved draft','start_input':'bad','end_input':'00:00:01,200','note':'note'})

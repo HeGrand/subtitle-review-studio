@@ -140,28 +140,55 @@ def make_rows(text, aligned, line, evidence, width, max_seconds, duration_ms):
             provenance['script_source'] = {'path': source['path'], 'line': source['line'],
                                            'end_line': source.get('end_line', source['line']),
                                            'reference_name': Path(source['path']).name, 'episode': line['episode']}
-        result.append(dict(text='\n'.join(wrapped), start_ms=start, end_ms=end, deleted=False,
+        result.append(dict(text='\n'.join(wrapped), layout_source=excerpt, start_ms=start, end_ms=end, deleted=False,
                            reasons=[], generation_source=provenance))
     return result
 
 
 def match_lines(lines, primary, alternate, align, duration, settings):
+    from .generation import matching_lines
+    lines = matching_lines(lines)
     texts = [strip_opening_ellipsis(line['text']) for line in lines]
     width = int(settings.get('max_line_chars_en', 42))
     max_seconds = float(settings.get('max_cue_seconds', 6))
     if not 8 <= width <= 80 or not 1 <= max_seconds <= 12:
         raise UserError('字幕长度或时长设置超出范围。')
-    sources = [(primary, linked_words(texts, primary), True), (alternate, linked_words(texts, alternate), False)]
+    def source(words, is_primary):
+        first_words = defaultdict(list)
+        for index, word in enumerate(words):
+            first_words[keys(word['word'])].append(index)
+        return words, linked_words(texts, words), is_primary, first_words
+
+    sources = [source(primary, True), source(alternate, False)]
     rows, missing = [], []
     duration_ms = round(duration * 1000)
     for i, (text, line) in enumerate(zip(texts, lines)):
         best_evidence = (0, [])
-        for words, links, is_primary in sources:
+        for words, links, is_primary, first_words in sources:
             ids = links[i]
             rough = words[ids[0]:ids[-1] + 1] if ids else []
-            if len(ids) > best_evidence[0]:
+            target = keys(text)
+            floor = round(rows[-1]['end_ms'] - 120) if rows else 0
+            if len(ids) > best_evidence[0] and rough and round(rough[0]['start'] * 1000) >= floor:
                 best_evidence = (len(ids), rough)
-            if len(ids) < .8 * max(1, len(keys(text))):
+            if len(ids) < .8 * max(1, len(target)) or (rough and round(rough[0]['start'] * 1000) < floor):
+                # A skipped or reordered line may still have an exact, forward ASR window.
+                # Do not jump past the next well-supported line to a later repetition.
+                ceiling = duration
+                for j in range(i + 1, len(texts)):
+                    future = links[j]
+                    if future and len(future) >= .8 * max(1, len(keys(texts[j]))) and words[future[0]]['start'] * 1000 >= floor:
+                        ceiling = words[future[0]]['start']
+                        break
+                words_in_line = lexical(text)
+                rough = []
+                for start in first_words.get(keys(words_in_line[0]), ()) if words_in_line else ():
+                    candidate = words[start:start + len(words_in_line)]
+                    if (candidate[0]['start'] * 1000 >= floor and candidate[-1]['end'] <= ceiling
+                            and lexical(' '.join(w['word'] for w in candidate)) == words_in_line):
+                        rough = candidate
+                        break
+            if not rough:
                 continue
             aligned = select_alignment(text, rough, align, duration, rows[-1]['end_ms'] - 121 if rows else -1, is_primary)
             if not aligned:
@@ -172,7 +199,9 @@ def match_lines(lines, primary, alternate, align, duration, settings):
                 rows.extend(formatted)
                 break
         else:
-            _, rough = best_evidence
+            count, rough = best_evidence
+            if count < .8 * max(1, len(keys(text))):
+                rough = []
             missing.append((text, rough, len(rows)))
 
     for a, b in zip(rows, rows[1:]):
@@ -181,13 +210,14 @@ def match_lines(lines, primary, alternate, align, duration, settings):
     for text, rough, index in missing:
         left = rows[index - 1]['end_ms'] if index else 0
         right = rows[index]['start_ms'] if index < len(rows) else duration_ms
-        if rough:
+        if rough and round(rough[0]['start'] * 1000) >= left - 120 and round(rough[-1]['end'] * 1000) <= right:
             start = max(0, round(rough[0]['start'] * 1000))
             end = min(duration_ms, round(rough[-1]['end'] * 1000))
             estimated = False
         else:
             start, end = min(left, right), max(left, right)
             estimated = True
+            rough = []
         if end <= start:
             start, end = max(0, start - 500), min(duration_ms, start + 500)
         if end > start:
@@ -196,21 +226,29 @@ def match_lines(lines, primary, alternate, align, duration, settings):
     return rows, issues
 
 
-def run(args):
+def model_loading_message(device):
+    stage = '正在初始化显卡环境并加载识别模型' if device == 'cuda' else '正在加载 CPU 识别模型'
+    return stage + '。首次可能需要 1–2 分钟，后续集数通常会更快。'
+
+
+def run(args, cache=None):
+    if cache is None:
+        cache = {}
+    cold = not cache
     def progress(percent, message):
         if args.status:
             atomic_json(Path(args.status), {'progress': percent, 'message': message})
 
     os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
-    if (PORTABLE / 'deps').is_dir():
+    if cold and (PORTABLE / 'deps').is_dir():
         sys.path.insert(0, str(PORTABLE / 'deps'))
     align_device = 'cuda' if args.cuda_alignment else 'cpu'
-    if align_device == 'cuda' and CUDA_DEPS.is_dir():
+    if cold and align_device == 'cuda' and CUDA_DEPS.is_dir():
         sys.path.insert(0, str(CUDA_DEPS))
     from .acceleration import prepare_gpu_libraries
     import numpy as np
     import torch
-    if not args.recognition_input and args.device == 'cuda':
+    if cold and not args.recognition_input and args.device == 'cuda':
         prepare_gpu_libraries()
     import whisperx
 
@@ -223,7 +261,7 @@ def run(args):
     if args.recognition_input:
         recognition = read_json(args.recognition_input)
     else:
-        recognition = recognize(args, audio, whisperx, progress)
+        recognition = recognize(args, audio, whisperx, progress, cache)
         if args.recognition_output:
             atomic_json(Path(args.recognition_output), recognition)
 
@@ -234,7 +272,9 @@ def run(args):
         torch.backends.cudnn.allow_tf32 = False
     device_label = 'GPU' if align_device == 'cuda' else 'CPU'
     progress(74, f'WhisperX 使用 {device_label} 校准识别词的时间')
-    model, metadata = whisperx.load_align_model('en', align_device, model_dir=str(checkpoint_dir()))
+    if 'align' not in cache:
+        cache['align'] = whisperx.load_align_model('en', align_device, model_dir=str(checkpoint_dir()))
+    model, metadata = cache['align']
     primary = timed_words(whisperx.align(recognition['segments'], model, metadata, audio, align_device)['word_segments'])
 
     def align(text, start, end):
@@ -247,7 +287,8 @@ def run(args):
         raise UserError('WhisperX 没有可靠对齐本集文稿，请检查集数、语言或素材。')
     # Retain the independent recognition for review. Raise unclaimed, confident
     # phrases outside the aligned and pending spans as separate listening items.
-    transcript = {'duration': duration, 'execution': {'device': recognition['device'], 'alignment_device': align_device}, 'segments': [
+    transcript = {'duration': duration, 'execution': {'device': recognition['device'], 'alignment_device': align_device, 'pid': os.getpid(),
+                    'asr_loaded': cold and not args.recognition_input, 'align_loaded': cold}, 'segments': [
         {'words': [dict(word=w['word'], start=w['start'], end=w['end'], probability=w.get('score', 0))
                    for w in primary]}]}
     spans = [(r['start_ms'] - 150, r['end_ms'] + 150) for r in rows + issues]
@@ -266,7 +307,7 @@ def run(args):
     atomic_json(Path(args.output), dict(rows=rows, issues=issues, transcript=transcript, unmatched=extras))
 
 
-def recognize(args, audio, whisperx, progress):
+def recognize(args, audio, whisperx, progress, cache):
     from faster_whisper.utils import download_model
     from faster_whisper.vad import VadOptions, get_speech_timestamps
     from whisperx import asr as whisperx_asr
@@ -276,11 +317,13 @@ def recognize(args, audio, whisperx, progress):
                              speech_pad_ms=180, max_speech_duration_s=28)
         return get_speech_timestamps(item['waveform'].squeeze(0).numpy(), options)
 
-    progress(20, 'WhisperX 加载本地模型')
-    path = args.model or download_model(args.download_model, cache_dir=args.cache)
-    whisperx_asr.merge_chunks = speech_chunks
-    asr = whisperx.load_model(path, args.device, compute_type='float16' if args.device == 'cuda' else 'int8',
+    if 'asr' not in cache:
+        progress(20, model_loading_message(args.device))
+        path = args.model or download_model(args.download_model, cache_dir=args.cache)
+        whisperx_asr.merge_chunks = speech_chunks
+        cache['asr'] = whisperx.load_model(path, args.device, compute_type='float16' if args.device == 'cuda' else 'int8',
                               language='en', vad_model=vad, asr_options={'multilingual': False, 'hotwords': None})
+    asr = cache['asr']
     progress(32, 'WhisperX 首轮语音识别')
     heard = asr.transcribe(audio, batch_size=4, language='en')
     # A second decode without VAD preserves cues that the batched pass skipped.
@@ -301,4 +344,14 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--recognition-input')
     mode.add_argument('--recognition-output')
-    run(parser.parse_args())
+    if sys.argv[1:] == ['--worker']:
+        import gc
+        import json
+        cache = {}
+        for request in sys.stdin.buffer:
+            args = parser.parse_args(json.loads(request))
+            run(args, cache)
+            gc.collect()
+            atomic_json(Path(args.status), {'complete': True})
+    else:
+        run(parser.parse_args())

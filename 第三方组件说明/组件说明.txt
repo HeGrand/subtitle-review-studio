@@ -1,0 +1,5 @@
+CPython运行时由本机已验证安装独立复制，使用_pth隔离，不读取系统Python或用户site-packages；许可证见.runtime/python/LICENSE.txt。
+各Python组件的许可证随.runtime/deps中的dist-info保留。
+FFmpeg许可证和来源说明随imageio_ffmpeg组件保留。
+Microsoft Visual C++运行库使用Visual Studio Redist/MSVC/x64的应用本地可再发行DLL，不包含开发工具。
+模型：mobiuslabsgmbh/faster-whisper-large-v3-turbo，保留来源及Whisper MIT许可。

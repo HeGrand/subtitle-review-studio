@@ -78,6 +78,30 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(explanation['title'])
             self.assertTrue(explanation['action'])
 
+    def test_cuda_in_traceback_path_does_not_mean_gpu_failure(self):
+        raw = '  File "C:/test/cuda-deps/torch/__init__.py", line 32\nValueError: invalid data'
+        error = explain_error(raw)
+        self.assertIn('音视频', error['title'])
+        self.assertEqual(error['detail'], raw)
+        self.assertIn('显卡', explain_error('RuntimeError: CUDA error: no kernel image')['title'])
+
+    def test_damaged_mp4_takes_priority_over_missing_path_patterns(self):
+        messages = ('[mov,mp4,m4a,3gp,3g2,mj2] moov atom not found',
+                    'Error opening input: Invalid data',
+                    'C:/video.mp4: Invalid data found when processing input\nNo such file or directory')
+        for message in messages:
+            with self.subTest(message=message):
+                result = explain_error(message)
+                self.assertEqual(result['title'], '视频文件损坏或无法解码')
+                self.assertIn('本地播放器', result['action'])
+                self.assertEqual(result['detail'], message)
+
+    def test_explicit_missing_paths_still_classify_as_missing(self):
+        for detail in (FileNotFoundError(2, 'No such file or directory', '32.mp4'),
+                       'Error opening input: No such file or directory', 'The network path was not found'):
+            self.assertEqual(explain_error(detail)['title'], '找不到所需文件或共享盘暂时断开')
+        self.assertNotIn('找不到所需文件', explain_error('Decoder not found')['title'])
+
 
 if __name__ == '__main__':
     unittest.main()

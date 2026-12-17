@@ -33,6 +33,8 @@ def main():
             component=source/'.runtime'/name
             if component.is_dir():
                 shutil.copytree(component,runtime/name,ignore=IGNORE)
+        if not (runtime/'desktop').exists() and source == APP:
+            shutil.copytree(APP/'node_modules/electron/dist',runtime/'desktop',ignore=IGNORE)
         shutil.copytree(source/'第三方组件说明',root/'第三方组件说明',ignore=IGNORE)
     else:
         build_runtime(out, root, args)
@@ -51,7 +53,7 @@ def main():
     write(root/'先读我.txt',f'字幕工作室 v{version} · Windows x64\n\n'
           '完整解压到可写目录后，双击「字幕工作室.exe」。请将项目放在应用目录之外。\n'
           '完整离线包已包含本地识别组件。首次识别会检查可用设备，有兼容 NVIDIA 显卡和驱动时可用 GPU。\n'
-          '在「生成」导入视频和文稿，完成匹配后进入「听改」，再从「导出」写出 SRT。已有 0.3.x 项目可直接打开。\n'
+          '在「生成」导入视频和文稿，完成匹配后进入「听改」，在「审片」连续通看，最后从「导出」写出 SRT。已有 0.3.x 和 1.0.0 项目可直接打开。\n'
           '需要外部 AI 时可在设置中添加服务，或复制剧本与提示词。\n'
           '详细安装和轻量更新方法见 docs/INSTALL.md。\n')
     print('构建完成 '+str(root),flush=True)

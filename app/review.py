@@ -67,18 +67,37 @@ def task_in_scope(data,task):
     return not bool(re.search('漏句|无对应字幕|无字幕',text))
 
 
+def review_notes(c):
+    note_text = c.get('note', '')
+    if 'generated_reasons' in c:
+        return note_text, c['generated_reasons']
+    suggestions = {item.get('reason') for item in c.get('time_adjustments', [])}
+    timing_sentence = re.compile(
+        r'(?:连续人声覆盖短空档，建议接上出点|检测到人声起点，建议校准入点)'
+        r'：\d{2,}:\d{2}:\d{2},\d{3} → \d{2,}:\d{2}:\d{2},\d{3}（(?:仅建议|已调整)，待试听）')
+    manual, detected = [], []
+    for note in note_text.split('；'):
+        (detected if note in suggestions or timing_sentence.fullmatch(note) else manual).append(note)
+    return '；'.join(manual), detected
+
+
 def human_reasons(c,data):
     reasons=[];related=set(c.get('merged_ids') or [c['id']])
     if c.get('draft'):reasons.append('本条有尚未确认的人工草稿')
     if c.get('manual_hold'):reasons.append('本条被明确恢复为待人工审核')
-    if c.get('note'):
-        for note in c['note'].split('；'):
+    note_text, generated = review_notes(c)
+    if note_text:
+        reasons.append('本条备注：'+note_text)
+    legacy_matching = () if 'generated_reasons' in c else tuple(
+        n for n in note_text.split('；') if n.startswith(('识别', '实说内容', '此处按文稿', '文稿只匹配', '部分字边界', '台词存在重复')))
+    for note in [*generated, *legacy_matching]:
+        if note:
             if note.startswith('检测到人声起点') or note.startswith('连续人声'):
                 reasons.append('本地音频检测：'+note)
             elif note.startswith(('识别', '实说内容', '此处按文稿', '文稿只匹配', '部分字边界', '台词存在重复')):
                 reasons.append('本地识别 / 文稿匹配：'+note)
             else:
-                reasons.append('本条备注：'+note)
+                reasons.append('本地文稿匹配：'+note)
     if c.get('script_coverage') and not any('部分词' in reason for reason in reasons):
         reasons.append('文稿只匹配到部分词，请试听核对是否漏词。')
     if onset := data.get('_early_onset', {}).get(c['id']):reasons.append(onset)
@@ -110,7 +129,7 @@ def category(c, data):
         return 'approved'
     if c.get('draft'):
         return 'draft'
-    if (c.get('manual_hold') or c.get('note') or c.get('script_coverage') or c.get('time_adjustments')
+    if (c.get('manual_hold') or c.get('note') or c.get('generated_reasons') or c.get('script_coverage') or c.get('time_adjustments')
             or c['id'] in data.get('_early_onset', {}) or c['id'] in data.get('_deleted_prefixes', {})
             or c['id'] in data.get('_overlap_ids', ())):
         return 'human'

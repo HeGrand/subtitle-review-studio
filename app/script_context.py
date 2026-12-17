@@ -26,6 +26,12 @@ def safe_path(root, relative):
 
 
 def episode_number(text):
+    bilingual = re.fullmatch(
+        r'(第\s*(?:\d{1,6}[A-Za-z]?|[零〇一二两三四五六七八九十百]+)\s*集)'
+        r'\s*(?:[|｜/·—–-]\s*)?((?:EPISODE|EP)\s*\d{1,6}[A-Za-z]?)', text, re.I)
+    if bilingual:
+        chinese, english = (episode_number(part) for part in bilingual.groups())
+        return chinese if chinese == english else None
     match = re.fullmatch(r'(?:EPISODE|EP)\s*(\d{1,6})([A-Za-z]?)', text, re.I)
     if not match:
         match = re.fullmatch(r'第\s*(\d{1,6})([A-Za-z]?)\s*集', text)

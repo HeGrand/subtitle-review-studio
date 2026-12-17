@@ -1,14 +1,18 @@
 'use strict';
-const {app,BrowserWindow,ipcMain,dialog,Menu,clipboard,shell}=require('electron');
+const {app,BrowserWindow,ipcMain,dialog,Menu,clipboard,shell,net}=require('electron');
 const fs=require('node:fs');const fsp=fs.promises;const path=require('node:path');const http=require('node:http');const {spawn}=require('node:child_process');
 const {normalizeAbsolute}=require('./paths.cjs');
 const {version}=require('./package.json');
+const {createUpdates}=require('./updates.cjs');
 const root=fs.realpathSync(process.env.SUBTITLE_APP_ROOT||path.join(__dirname,'..'));
 const appId='SubtitleReviewStudio.Desktop';
 const studioIcon=path.join(__dirname,'studio.ico');
 const userData=path.join(root,'.runtime','desktop-user-data');fs.mkdirSync(userData,{recursive:true});app.setPath('userData',userData);
 if(process.platform==='win32')app.setAppUserModelId(appId);
 let window,backend,origin='',approvedExit=false,closePending=false;
+let restartForUpdate=false;
+let handingOffUpdate=false;
+const updates=createUpdates({root,userData,version,fetch:(url,options)=>net.fetch(url,options)});
 function get(url,headers={}){return new Promise((resolve,reject)=>{
  const request=http.get(url,{headers,timeout:2000},response=>{let body='';response.setEncoding('utf8');response.on('data',chunk=>body+=chunk);response.on('end',()=>response.statusCode===200?resolve(body):reject(Error('HTTP '+response.statusCode)));});
  request.on('timeout',()=>request.destroy(Error('连接本机服务超时')));request.on('error',reject);
@@ -104,8 +108,30 @@ ipcMain.handle('subtitle:describe-paths',async(event,paths)=>{
   }finally{clearTimeout(timer);}
  }));
 });
-ipcMain.on('subtitle:close-ready',event=>{trusted(event);if(closePending){approvedExit=true;window.destroy();}});
-ipcMain.on('subtitle:close-cancel',event=>{trusted(event);closePending=false;});
+ipcMain.handle('subtitle:update-check',event=>{trusted(event);return process.env.SUBTITLE_OFFLINE==='1' ? {state:'unavailable'} : updates.check();});
+ipcMain.handle('subtitle:update-download',event=>{trusted(event);return updates.download();});
+ipcMain.handle('subtitle:update-result',event=>{trusted(event);return updates.lastResult();});
+ipcMain.handle('subtitle:update-install',event=>{
+ trusted(event);
+ if(closePending||!updates.ready||!backend?.pid||backend.exitCode!==null)throw Error('请正常重启工作台后，再重试安装。');
+ restartForUpdate=true;
+ window.close();
+});
+ipcMain.on('subtitle:close-ready',async event=>{
+ trusted(event);
+ if(!closePending||approvedExit||handingOffUpdate)return;
+ if(restartForUpdate){
+  handingOffUpdate=true;
+  try{await updates.install(backend?.pid);}
+  catch{
+   closePending=false;restartForUpdate=false;handingOffUpdate=false;
+   dialog.showErrorBox('无法启动更新','项目已保存。请确认应用目录可写，或使用轻量更新包手动更新。');
+   return;
+  }
+ }
+ approvedExit=true;window.destroy();
+});
+ipcMain.on('subtitle:close-cancel',event=>{trusted(event);closePending=false;restartForUpdate=false;});
 if(!app.requestSingleInstanceLock())app.quit();
 else{
  app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.show();window.focus();}});
@@ -113,7 +139,7 @@ else{
   try{
    const url=await startServer();origin=new URL(url).origin;
    Menu.setApplicationMenu(null);
-   window=new BrowserWindow({title:'字幕工作室',width:1500,height:1000,minWidth:1000,minHeight:650,show:false,icon:studioIcon,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}});
+   window=new BrowserWindow({title:`字幕工作室 ${version}`,width:1500,height:1000,minWidth:1000,minHeight:650,show:false,icon:studioIcon,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}});
    const launcher=path.join(root,'字幕工作室.exe');
    if(process.platform==='win32'&&fs.existsSync(launcher)){
     window.setAppDetails({appId,appIconPath:launcher,relaunchCommand:`"${launcher}"`,relaunchDisplayName:'字幕工作室'});

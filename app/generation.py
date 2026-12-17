@@ -7,7 +7,7 @@ import textwrap
 import uuid
 from pathlib import Path
 
-from .core import UserError, atomic_json, digest, episode_order, fingerprint, normalize_episode, now, stamp
+from .core import UserError, atomic_json, atomic_write, digest, discard_temp, episode_order, fingerprint, normalize_episode, now, stamp
 from .script_context import TOKEN, episode_number
 
 
@@ -64,11 +64,13 @@ def parse_script(text, path):
     """Conservative rules: character headings or explicit NAME: dialogue only."""
     lines, episodes = [], {}
     ep, speaker, seen = None, '', set()
+    bilingual_heading = False
     for number, raw in enumerate(text.splitlines(), 1):
         value = raw.strip()
         header = normalize_episode(episode_number(value))
         if header is not None:
             ep, speaker, seen = header, '', set()
+            bilingual_heading = bool(re.search(r'集\s*(?:[|｜/·—–-]\s*)?EP', value, re.I))
             episodes.setdefault(ep, [])
             continue
         if not ep or not value:
@@ -76,11 +78,20 @@ def parse_script(text, path):
         episodes[ep].append({'line': number, 'text': value})
         if re.match(r'^(?:INT\.|EXT\.|INT/EXT|IMPORTANT|重点营销|内景|外景|场景)', value, re.I):
             speaker = ''; continue
-        explicit = re.match(r'^([A-Za-z][A-Za-z .’\'()-]{0,35}|[\u3400-\u9fff]{1,12})\s*[:：]\s*(.+)$', value)
+        name = r"[A-Z][A-Z0-9 .’'\-]{0,45}" if bilingual_heading else r"[A-Za-z][A-Za-z0-9 .’'\-]{0,45}"
+        explicit = re.fullmatch(
+            rf"\s*({name}|[\u3400-\u9fff]{{1,12}})"
+            r"(?:\s*[（(][^（）()]*[）)])*\s*[:：]\s*(.+)", value)
         if explicit:
             who, dialogue = explicit.groups()
-            lines.append({'episode': ep, 'speaker': who, 'text': dialogue, 'language': language(dialogue),
-                          'source': {'path': path, 'line': number, 'text': value}})
+            who = who.strip()
+            direction = re.search(r'^(?:人物|出场人物|角色名单|屏幕|画面|镜头|字幕|音效|承接上集|上集|场景|第[一二三四五六七八九十\d]+条)'
+                                  r'|画面$|写着$|写的是$|考核$|算账$|尴尬暧昧$', who)
+            if not direction and who.upper().rstrip('.') not in {
+                    'CHARACTERS', 'CAST', 'ON SCREEN', 'INSERT', 'SFX', 'SUPER', 'CUT TO', 'FADE IN', 'FADE OUT',
+                    'DREAM', 'END DREAM', 'CLICK'}:
+                lines.append({'episode': ep, 'speaker': who, 'text': dialogue, 'language': language(dialogue),
+                              'source': {'path': path, 'line': number, 'text': value}})
             speaker = ''; continue
         if re.fullmatch(r"[A-Z][A-Z .’'()\-]{0,44}", value) and not re.fullmatch(r'(?:DAY|NIGHT|CONTINUOUS|FADE OUT)', value):
             speaker, seen = value, set(); continue
@@ -100,7 +111,89 @@ def parse_script(text, path):
             lines.append({'episode': ep, 'speaker': speaker, 'text': cleaned, 'language': lang,
                           'source': {'path': path, 'line': number, 'text': value}})
             seen.add(lang)
-    return {'lines': lines, 'episode_source': episodes}
+    separated = {}
+    for index, line in enumerate(lines):
+        separated.setdefault((line['episode'], line['language']), []).append(index)
+    duplicates = set()
+    for indices in separated.values():
+        joined = {}
+        duplicates.update(indices[i] for i in duplicate_line_indexes([lines[index]['text'] for index in indices], joined))
+        for i, text in joined.items():
+            lines[indices[i]]['text'] = text
+    return {'lines': [line for index, line in enumerate(lines) if index not in duplicates], 'episode_source': episodes}
+
+
+def duplicate_line_indexes(texts, joined_lines=None):
+    """Find copied blocks of 3+ lines, including a short insert between copies."""
+    keys = [''.join(c for c in text.casefold() if c.isalnum()) for text in texts]
+    duplicates = set()
+    starts = {}
+    for second, key in enumerate(keys):
+        if second in duplicates or not key:
+            continue
+        candidates = starts.setdefault(key, [])
+        for first in reversed(candidates):
+            distance = second - first
+            if distance < 3 or distance > len(keys) - second + 2:
+                continue
+            span = 1
+            while (span < distance and second + span < len(keys) and keys[first + span]
+                   and keys[first + span] == keys[second + span]):
+                span += 1
+            if span >= 3 and distance - span <= 2 and len(set(keys[first:first + span])) >= 3:
+                duplicates.update(range(second, second + span))
+                # A pasted copy can start directly after the last line without a newline.
+                tail = second + span
+                if (first and distance == span + 1 and tail < len(keys) and keys[tail]
+                        and keys[second - 1] == keys[tail] + keys[first - 1]):
+                    duplicates.add(tail)
+                    if joined_lines is not None:
+                        joined_lines[second - 1] = texts[tail]
+                break
+        if second not in duplicates:
+            candidates.append(second)
+    return duplicates
+
+
+def matching_lines(lines):
+    joined = {}
+    duplicates = duplicate_line_indexes([line['text'] for line in lines], joined)
+    return [dict(line, text=joined[i]) if i in joined else line for i, line in enumerate(lines) if i not in duplicates]
+
+
+def duplicate_unmatched_ids(data, episodes):
+    """Recognize the legacy duplicate-block artifacts without rewriting the project."""
+    result = set()
+    for ep in episodes:
+        lang = data['episodes'].get(ep, {}).get('generation_language')
+        lines = [line['text'] for line in data.get('generation', {}).get('lines', [])
+                 if line['episode'] == ep and line['language'] == lang]
+        duplicates = duplicate_line_indexes(lines)
+        if not duplicates:
+            continue
+        def key(text):
+            return ''.join(c for c in text.casefold() if c.isalnum())
+        copied = {key(lines[index]) for index in duplicates}
+        rows = sorted((cue['accepted'] for cue in data['cues'] if cue['episode'] == ep and not cue['accepted']['deleted']),
+                      key=lambda row: row['start_ms'])
+        for issue in data['issues']:
+            if (issue.get('episode') != ep or issue.get('kind') != '文稿待定位' or issue.get('resolved')
+                    or issue.get('candidate') or issue.get('evidence_text') or not (
+                        issue.get('timing_estimated') or '此范围由相邻字幕定位' in issue.get('message', ''))):
+                continue
+            text = key(issue.get('script_text', ''))
+            if not text or text not in copied:
+                continue
+            parts = ''
+            for row in rows:
+                word = key(row['text'])
+                parts += word
+                if not text.startswith(parts):
+                    parts = word if text.startswith(word) else ''
+                if parts == text:
+                    result.add(issue['id'])
+                    break
+    return result
 
 
 def require_generation(project):
@@ -112,10 +205,31 @@ def import_script(project, path):
     require_generation(project)
     if project.data['cues']:
         raise UserError('项目已有字幕，请新建项目导入整本剧本。')
-    project.add_reference(path, 'script')
-    ref = project.data['references'][-1]
-    relative = str(ref['text_file']).replace('\\', '/')
-    parsed = parse_script((project.root / relative).read_text(encoding='utf-8-sig'), relative)
+    def validate(text, relative):
+        parsed = parse_script(text, relative)
+        if not parsed['episode_source'] or not parsed['lines']:
+            missing = '有效集数标题' if not parsed['episode_source'] else '角色台词'
+            raise UserError(f'未识别到{missing}。请使用独立分集标题（如「第 1 集」或「EPISODE 1」），'
+                            '并用「角色名：台词」或「角色名独占一行、下行写台词」的格式。')
+        return parsed
+
+    before = copy.deepcopy(project.data)
+    ref = None
+    try:
+        ref, parsed = project.add_reference(path, 'script', validate=validate, commit=False)
+        result = _install_script(project, ref, parsed)
+    except Exception as error:
+        project.data = before
+        if ref:
+            for key in ('file', 'text_file'):
+                discard_temp(project.root / ref[key])
+        if isinstance(error, (UserError, OSError, UnicodeError)):
+            raise UserError(str(error) + ' 原剧本与已提取或手改的文稿已完整保留。') from error
+        raise
+    return result
+
+
+def _install_script(project, ref, parsed):
     previous = project.data.get('generation', {})
     edited = set(previous.get('edited_lines', []))
     parsed['lines'] = [x for x in parsed['lines'] if x['episode'] + ':' + x['language'] not in edited]
@@ -134,7 +248,30 @@ def has_generated(project, episode):
                 or any(c['episode'] == episode for c in project.data['cues']))
 
 
+def confirm_batch(project, items):
+    if not isinstance(items, list) or not items:
+        raise UserError('请先选择需要回填的集数。')
+    counts = {}
+    for item in items:
+        ep = normalize_episode(item['episode'])
+        lines = item['lines']
+        if not ep or ep in counts or not isinstance(lines, list) or not lines or not all(
+                isinstance(line, str) and line.strip() for line in lines):
+            raise UserError('集号重复或台词为空，请核对回填内容。')
+        if not project.data.get('generation', {}).get('episode_source', {}).get(ep):
+            raise UserError(f'第 {ep} 集没有对应剧本。')
+        counts[ep] = _set_lines(project, ep, item['language'], lines)
+    project.commit('批量回填文稿 · ' + '、'.join(counts))
+    return counts
+
+
 def confirm_lines(project, episode, lang, texts):
+    count = _set_lines(project, episode, lang, texts)
+    project.commit('保存本集文稿')
+    return {'lines': count}
+
+
+def _set_lines(project, episode, lang, texts):
     require_generation(project)
     ep = normalize_episode(episode)
     if not ep:
@@ -167,8 +304,7 @@ def confirm_lines(project, episode, lang, texts):
     edited = g.setdefault('edited_lines', [])
     if ep + ':' + lang not in edited:
         edited.append(ep + ':' + lang)
-    project.commit('保存本集文稿')
-    return {'lines': len(revised)}
+    return len(revised)
 
 
 def mark_lines(project, episode, lang, confirmed):
@@ -231,11 +367,22 @@ def episode_version_rows(data, episode):
     return {name: [row for row in data.get(name, []) if belongs(row)] for name in VERSION_ROWS}
 
 
-def archive_episode_version(project, episode):
+def archive_episode_version(project, episode, *, snapshot=None):
     generation_id = uuid.uuid4().hex
     archive = f'history/字幕重跑前-{episode}-{generation_id}.json'
-    atomic_json(project.root / archive, project.data)
+    atomic_json(project.root / archive, project.data if snapshot is None else snapshot)
     return generation_id, archive
+
+
+def remove_episode_version(data, episode):
+    for name, rows in episode_version_rows(data, episode).items():
+        removed = {id(row) for row in rows}
+        data[name] = [row for row in data.get(name, []) if id(row) not in removed]
+    data.get('api_review_runs', {}).pop(episode, None)
+    data['version'] += 1
+    markers = data.get('generation', {}).get('line_confirmations', {})
+    markers.pop(episode + ':en', None)
+    markers.pop(episode + ':zh', None)
 
 
 def reset_episode(project, episode):
@@ -245,15 +392,8 @@ def reset_episode(project, episode):
     if not item or not has_generated(project, episode):
         raise UserError('本集还没有可清空的字幕。')
     generation_id, archive = archive_episode_version(project, episode)
-    for name, rows in episode_version_rows(data, episode).items():
-        removed = {id(row) for row in rows}
-        data[name] = [row for row in data.get(name, []) if id(row) not in removed]
+    remove_episode_version(data, episode)
     data['jobs'].pop(episode, None)
-    data.get('api_review_runs', {}).pop(episode, None)
-    data['version'] += 1
-    markers = data.get('generation', {}).get('line_confirmations', {})
-    markers.pop(episode + ':en', None)
-    markers.pop(episode + ':zh', None)
     item.update(original_srt='', source_srt='', srt_fingerprint=None, generation_id=generation_id,
                 local_status='已清空字幕，等待重新匹配')
     project.commit('清空本集字幕并保留旧版本', extra={'episode': episode, 'archive': archive})
@@ -295,7 +435,7 @@ def restore_episode_version(project, episode, version_id):
     current = data['episodes'].get(episode)
     record = next((h for h in data['history'] if h['id'] == version_id and h.get('extra', {}).get('episode') == episode), None)
     relative = record.get('extra', {}).get('archive', '') if record else ''
-    if not current or not re.fullmatch(r'history/字幕重跑前-\d+-[a-f0-9]{32}\.json', relative):
+    if not current or not re.fullmatch(r'history/字幕重跑前-\d+[A-Z]?-[a-f0-9]{32}\.json', relative):
         raise UserError('找不到本集旧版本。')
     saved = read_json(project.root / relative)
     old = saved.get('episodes', {}).get(episode)
@@ -321,9 +461,9 @@ def restore_episode_version(project, episode, version_id):
         target.pop(episode, None)
         if episode in saved.get(name, {}):
             target[episode] = saved[name][episode]
-    generation = data['generation']
+    generation = data.setdefault('generation', {})
     prior = saved.get('generation', {})
-    generation['lines'] = [line for line in generation['lines'] if line['episode'] != episode]
+    generation['lines'] = [line for line in generation.get('lines', []) if line['episode'] != episode]
     generation['lines'].extend(line for line in prior.get('lines', []) if line['episode'] == episode)
     for name in ('line_confirmations', 'edited_lines'):
         if name == 'line_confirmations':
@@ -933,7 +1073,7 @@ def build_cues(transcript, script_lines, lang, settings=None, unmatched=None):
                                   'path': line['source']['path'], 'line': line['source']['line'],
                                   'end_line': line['source'].get('end_line', line['source']['line']),
                                   'reference_name': Path(line['source']['path']).name, 'episode': line['episode']}}
-        result.append({'text': '\n'.join(wrapped), 'start_ms': round(start * 1000), 'end_ms': round(end * 1000),
+        result.append({'text': '\n'.join(wrapped), 'layout_source': raw_text, 'start_ms': round(start * 1000), 'end_ms': round(end * 1000),
                        'deleted': False, 'reasons': reasons, 'generation_source': provenance,
                        **({'script_coverage': covered} if covered and covered['missing'] else {})})
     # Boundaries may coincide; overlap caused by ASR estimates is surfaced rather
@@ -945,19 +1085,20 @@ def build_cues(transcript, script_lines, lang, settings=None, unmatched=None):
 
 
 def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=None, unmatched=None,
-                 unmatched_script=(), local_alignment=False):
+                 unmatched_script=(), local_alignment=False, onset_audio=None, archive=None, finish=None,
+                 before_replace=None):
     require_generation(project)
-    if has_generated(project, episode):
+    if has_generated(project, episode) and not archive:
         raise UserError('本集已有生成记录，请使用生成队列中的重新匹配。')
     ep = project.data['episodes'][episode]
     g = project.data.get('generation', {})
-    lines = [x for x in g.get('lines', []) if x['episode'] == episode and x['language'] == ep['generation_language']]
+    lines = matching_lines([x for x in g.get('lines', []) if x['episode'] == episode and x['language'] == ep['generation_language']])
     lang = ep['generation_language']
     rows = prepared_rows
     if prepared_rows is None:
         unmatched = []
         rows = build_cues(transcript, lines, lang, {**g.get('settings', {}), 'script_only': True}, unmatched)
-    from .onset import continuous_gaps, onset_candidates
+    from .onset import continuous_gaps, onset_candidates, quiet_onsets
     def record_timing(row, field, target, reason, apply):
         original = row[field]
         row.setdefault('time_adjustments', []).append({'field': field, 'from': original, 'to': target,
@@ -975,6 +1116,13 @@ def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=
     extra_ranges = [(round(fragment[0]['start'] * 1000), round(fragment[-1]['end'] * 1000))
                     for fragment in unmatched or ()]
     extra_ranges.extend((item['start_ms'], item['end_ms']) for item in unmatched_script)
+    if onset_audio is not None and g.get('settings', {}).get('quiet_onset', True):
+        for row, target in quiet_onsets(onset_audio, rows):
+            start = row['start_ms']
+            # Keep located unmatched dialogue available for review.
+            protected_end = max((end for begin, end in extra_ranges if begin < start and target < end), default=target)
+            if protected_end < start:
+                row['start_ms'] = max(target, protected_end)
     for row, target in continuous_gaps(rows, speech_regions, extra_ranges):
         if local_alignment and target - row['end_ms'] < 150:
             row['end_ms'] = target
@@ -985,7 +1133,7 @@ def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=
     filename = f'{episode}-{generation_id}.srt' if generation_id else f'{episode}.srt'
     relative = 'originals/' + filename
     target = project.root / relative
-    target.write_text(content, encoding='utf-8-sig')
+    atomic_write(target, lambda temp: temp.write_text(content, encoding='utf-8-sig'))
     fp = fingerprint(target, True)
     for index, item in enumerate(rows):
         row = {k: item[k] for k in ('text', 'start_ms', 'end_ms', 'deleted')}
@@ -996,10 +1144,10 @@ def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=
         cid = uuid.uuid5(uuid.UUID(project.data['project_id']), identity).hex
         project.data['cues'].append({'id': cid, 'episode': episode, 'source_number': index + 1,
             'original': copy.deepcopy(row), 'accepted': copy.deepcopy(row), 'draft': None, 'status': 'pending',
-            'note': '；'.join(item['reasons']), 'opinions': [], 'confirmed_at': None,
+            'note': '', 'generated_reasons': item['reasons'], 'opinions': [], 'confirmed_at': None,
             'generation_source': item['generation_source'],
             **({'local_alignment_hash': digest(row)} if local_alignment and not item['reasons'] else {}),
-            **{key: item[key] for key in ('local_retry', 'script_coverage', 'time_adjustments') if item.get(key)}})
+            **{key: item[key] for key in ('local_retry', 'script_coverage', 'time_adjustments','layout_source') if item.get(key)}})
     ep.update(original_srt=relative, source_srt=str(target), srt_fingerprint=fp,
               local_status='字幕已生成，进入听改', duration_ms=round(transcript['duration'] * 1000))
     for fragment in unmatched or ():
@@ -1017,9 +1165,16 @@ def install_cues(project, episode, transcript, speech_regions=(), prepared_rows=
             'id': uuid.uuid4().hex, 'episode': episode, 'cue_id': None, 'resolved': False,
             'kind': '文稿待定位', 'script_only_extra': True,
             'start_ms': item['start_ms'], 'end_ms': item['end_ms'], 'script_text': item['script_text'],
-            'evidence_text': item['evidence_text'], 'clip': None,
+            'evidence_text': item['evidence_text'], 'clip': None, 'timing_estimated': bool(item['estimated']),
             'message': ('音频证据不足。此范围由相邻字幕定位，请试听后确认。' if item['estimated']
                         else '识别到了候选片段，词级时间未通过校验，请试听后确认。')})
-    project.commit('从剧本与成片生成字幕', extra={'episode': episode, 'count': len(rows)})
-    return {'count': len(rows), 'flagged': sum(bool(r['reasons']) for r in rows),
-            'unmatched_count': len(unmatched or ()) + len(unmatched_script)}
+    result = {'count': len(rows), 'flagged': sum(bool(r['reasons']) for r in rows),
+              'unmatched_count': len(unmatched or ()) + len(unmatched_script)}
+    if finish:
+        project.data['jobs'].setdefault(episode, {}).update(finish(result))
+    extra = {'episode': episode, 'count': len(rows)}
+    if archive:
+        extra['archive'] = archive
+    project.commit('归档旧字幕并完成重新匹配' if archive else '从剧本与成片生成字幕', extra=extra,
+                   before_replace=before_replace)
+    return result

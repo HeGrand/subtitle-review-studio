@@ -52,9 +52,11 @@ export function ExportPage({project, scope, setScope, disabled, processing, run,
   const selected = episodes.includes(scope) ? scope : '';
   const [folder, setFolder] = useState('');
   const gapSetting = 'subtitle-workbench-export-short-gaps';
+  const [layout,setLayout]=useState("auto");
   const [joinShortGaps, setJoinShortGaps] = useState(() => localStorage.getItem(gapSetting) !== 'off');
   const [confirmFolder,setConfirmFolder] = useState(false);
   const [loadedSettings,setLoadedSettings] = useState<number>();
+  const [report,setReport] = useState<{key:string;result:string}>();
   const [checked, setChecked] = useState<{key: string; data: Checks}>();
   const [checkError, setCheckError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -111,10 +113,27 @@ export function ExportPage({project, scope, setScope, disabled, processing, run,
       setReceipt(undefined);
       const {result} = await request<{result:Receipt}>('export',{
         kind, folder:destination, episodes:selected ? [selected] : episodes, project_id:project.project_id, revision:project.revision,
-        join_short_gaps:joinShortGaps,
+        join_short_gaps:joinShortGaps, layout:kind==='delivery' ? layout : 'keep',
       });
       setReceipt(result);
     },kind);
+  }
+  function evaluate() {
+    execute(async()=>{
+      const reference = await desktop?.pickPath('srt');
+      if (!reference) return;
+      setReport(undefined);
+      const {result:r} = await request<{result:{missing_reference_numbers:number[];extra_generated_numbers:number[];
+        reference:number;onset_samples:number;median_abs_ms:number|null;token_f1:number|null;overlapping_rows:number;
+        manual_review:number;reference_coverage:number|null;warnings:string[]}}>('quality-eval',{
+        project_id:project.project_id,revision:project.revision,episode:selected,reference});
+      const pct=(x:number|null)=>x===null?'无样本':(100*x).toFixed(1)+'%';
+      setReport({key:currentKey,result:[
+        filename(reference),'入点绝对误差中位数 '+(r.median_abs_ms===null?'无样本':r.median_abs_ms+' ms'),
+        '可比入点 '+r.onset_samples+'/'+r.reference,'精修覆盖 '+pct(r.reference_coverage),'文本 F1 '+pct(r.token_f1),
+        '疑漏 '+r.missing_reference_numbers.length+' 条','疑多 '+r.extra_generated_numbers.length+' 条',
+        '重叠 '+r.overlapping_rows+' 条','需人工复核 '+r.manual_review+' 项',...r.warnings].join(' · ')});
+    });
   }
   const problems = checks?.delivery ?? [];
   const groups = groupDeliveryProblems(problems);
@@ -123,6 +142,12 @@ export function ExportPage({project, scope, setScope, disabled, processing, run,
     <div className="export-content">
       <div className="section-heading"><h1>导出</h1><ToolsMenu label="AI 交接与项目备份"
         picks={['handoff','backup','conflicts','tasks','review']} disabled={disabled} onPick={openTool}/></div>
+      <details><summary>本地质量评测</summary>
+        <p>在导出范围选择单集，与同画面的精修 SRT 对比。使用当前已确认字幕，不含草稿，不改动交付检查。</p>
+        <button disabled={!selected || disabled || processing || !desktop} onClick={evaluate}>选择精修 SRT 并评测</button>
+        {report?.key===currentKey && <p role="status">{report.result}</p>}
+        <small>按词序匹配，允许拆并句。命中不足一半的条目计疑漏或疑多，双方首词对齐且均覆盖至少一半才比较入点。人工复核量为阻断与建议合计。</small>
+      </details>
       <section className="export-settings" aria-label="导出设置">
         <label>导出范围<select aria-label="导出范围" value={selected} disabled={disabled} onChange={event => {
           setScope(event.target.value); setReceipt(undefined); setFailure(undefined);
@@ -136,6 +161,11 @@ export function ExportPage({project, scope, setScope, disabled, processing, run,
           setJoinShortGaps(event.target.checked);
           localStorage.setItem(gapSetting, event.target.checked ? 'on' : 'off');
         }}/>自动贴合 ≤ 0.25s 短空隙</label>
+        <label>交付 SRT 正文换行<select aria-label="交付 SRT 正文换行" disabled={disabled} value={layout} onChange={e=>{setLayout(e.target.value);setReceipt(undefined);}}>
+          <option value="auto">仅去掉自动折行（默认）</option>
+          <option value="keep">保留所有换行</option>
+          <option value="all">合并所有正文行（含人工换行）</option>
+        </select><small>{layout==='all'?'将合并人工换行，旧数据的英文空格按标点推断，请核对。':'旧数据无法区分来源时保留原换行。当前 SRT 不受影响。'}</small></label>
       </section>
       {failure && <section className="export-message" role="alert">
         <strong>{failure.message}</strong><p>{failure.next}</p>

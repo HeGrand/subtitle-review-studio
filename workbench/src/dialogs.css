@@ -24,3 +24,11 @@
 .review-context-menu [data-danger=true]{color:var(--error)}
 .review-context-menu [data-disabled]{opacity:.45;cursor:default}
 .context-separator{height:1px;background:var(--line);margin:3px 5px}
+.batch-script .script-choices{max-height:26vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.batch-script .script-choices label,.batch-script .script-consent{display:flex;align-items:center;gap:10px;padding:7px 10px;cursor:pointer}
+.batch-script .script-choices label:hover{background:var(--raised)}
+.batch-script input[type=checkbox]{width:16px;height:16px;flex:none;accent-color:var(--accent)}
+.batch-script .script-choices span:last-child{margin-left:auto;overflow-wrap:anywhere}
+.batch-script textarea{width:100%;min-height:78px;resize:vertical}
+.batch-script small{color:var(--muted)}
+.batch-script [role=status]:empty{display:none}

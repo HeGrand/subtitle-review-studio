@@ -33,7 +33,7 @@ def cuda_parts(entries):
         yield part
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--root',required=True);parser.add_argument('--output',required=True);parser.add_argument('--tag',default='v1.0.0')
+    parser=argparse.ArgumentParser();parser.add_argument('--root',required=True);parser.add_argument('--output',required=True);parser.add_argument('--tag',default='v1.2.0')
     args=parser.parse_args();root=Path(args.root).resolve();out=Path(args.output).resolve()
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?',args.tag):raise ValueError('Use a version tag such as v0.1.0')
     if out.is_relative_to(root):raise ValueError('Output must be outside the portable folder')

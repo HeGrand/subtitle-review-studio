@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -17,6 +18,8 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 1
 MEDIA_EXT = {'.mp4', '.mkv', '.mov', '.avi', '.webm', '.wav', '.mp3', '.m4a', '.flac', '.aac'}
 MARKERS = re.compile(r'【(?:人工审核|人工复核)[^】]*】|\[(?:REVIEW|ISSUE)[^\]]*\]', re.I)
+FILE_WRITE_LOCK = threading.RLock()
+FILE_RETRY_DELAYS = (.03, .06, .09, .12, .16, .20, .25, .30)
 
 
 class UserError(Exception):
@@ -31,18 +34,62 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
 
-def atomic_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+def file_access_busy(error):
+    code = getattr(error, 'winerror', None)
+    return code in (5, 32) or (code is None and isinstance(error, PermissionError) and os.name == 'nt')
+
+
+def retry_file_access(operation):
+    for delay in FILE_RETRY_DELAYS:
+        try:
+            return operation()
+        except OSError as error:
+            if not file_access_busy(error):
+                raise
+            time.sleep(delay)
+    return operation()
+
+
+def discard_temp(path):
     try:
+        retry_file_access(lambda: path.unlink(missing_ok=True))
+    except OSError:
+        pass
+
+
+def replace_file(temp, path, *, before_replace=None):
+    def replace():
+        if before_replace:
+            before_replace()
+        os.replace(temp, path)
+    with FILE_WRITE_LOCK:
+        try:
+            retry_file_access(replace)
+        except BaseException:
+            discard_temp(temp)
+            raise
+
+
+def atomic_write(path, write, *, before_replace=None):
+    path = Path(path)
+    with FILE_WRITE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+        try:
+            retry_file_access(lambda: write(temp))
+        except BaseException:
+            discard_temp(temp)
+            raise
+        replace_file(temp, path, before_replace=before_replace)
+
+
+def atomic_json(path, data, *, before_replace=None):
+    def write(temp):
         with temp.open('w', encoding='utf-8', newline='\n') as f:
             json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+    atomic_write(path, write, before_replace=before_replace)
 
 
 def digest(data):
@@ -139,6 +186,8 @@ def episode_order(value):
 
 def episode_key(name):
     stem = Path(name).stem
+    stem = re.sub(r'(\d[a-z]?)[ ._-]*v\d+(?![a-z0-9])', r'\1', stem, flags=re.I)
+    stem = re.sub(r'(?<![a-z0-9])v\d+(?![a-z0-9])', '', stem, flags=re.I)
     m = re.search(r'(?:episode|ep|第)\s*(\d+(?:[a-z](?![a-z0-9]))?)', stem, re.I)
     if not m:
         numbers = re.findall(r'\d+(?:[A-Za-z](?![A-Za-z0-9]))?', stem)
@@ -281,23 +330,26 @@ class Project:
         self.save()
         self.lock.close()
 
-    def save(self):
-        self.data['saved_at'] = now()
-        self.data['app_version'] = __version__
-        dest = self.root / 'project.json'
-        if dest.exists():
-            # Previous complete state is retained independently from the atomic replacement.
-            shutil.copy2(dest, self.root / 'history' / 'previous.json')
-        atomic_json(dest, self.data)
+    def save(self, *, before_replace=None):
+        with FILE_WRITE_LOCK:
+            self.data['saved_at'] = now()
+            self.data['app_version'] = __version__
+            dest = self.root / 'project.json'
+            if dest.exists():
+                atomic_write(self.root / 'history' / 'previous.json', lambda temp: shutil.copy2(dest, temp))
+            atomic_json(dest, self.data, before_replace=before_replace)
 
-    def commit(self, label, before=None, extra=None, *, preserve_redo=False):
+    def commit(self, label, before=None, extra=None, *, preserve_redo=False, before_replace=None):
         self.data['revision'] += 1
         self.data['finished'] = False
         if not preserve_redo:
             self.data.pop('redo_stack', None)
         self.data['history'].append({'id': uuid.uuid4().hex, 'at': now(), 'label': label,
                                      'before': before or [], 'extra': extra or {}, 'undone': False})
-        self.save()
+        if before_replace:
+            self.save(before_replace=before_replace)
+        else:
+            self.save()
 
     def by_id(self):
         return {c['id']: c for c in self.data['cues']}
@@ -323,7 +375,7 @@ class Project:
                 if h.get('extra', {}).get('episode') and h['extra'].get('archive')})
         for c in d['cues']:
             c['current'] = proposed(c)
-        from .review import category, LABELS, human_reasons, issue_pending, issue_in_scope, task_in_scope, valid_local_alignment
+        from .review import category, LABELS, human_reasons, issue_pending, issue_in_scope, task_in_scope, valid_local_alignment, review_notes
         from .terminology import context
         review_data,terms = context(self)
         from .script_context import annotate_entries, tokens
@@ -349,12 +401,16 @@ class Project:
                 asr = [word for word, _, _ in tokens(source['asr_text'])]
                 if asr and asr == [word for word, _, _ in tokens(source['script_excerpt'])]:
                     outdated = '实说内容未能确定对应剧本：保留识别文字，请听改'
-                    c['note'] = '；'.join(note for note in c.get('note', '').split('；') if note != outdated)
+                    if 'generated_reasons' in c:
+                        c['generated_reasons'] = [reason for reason in c['generated_reasons'] if reason != outdated]
+                    else:
+                        c['note'] = '；'.join(note for note in c.get('note', '').split('；') if note != outdated)
             c['category'] = category(c, review_data)
             c['category_label'] = LABELS[c['category']]
             if c['category'] == 'text_clear' and valid_local_alignment(c):
                 c['category_label'] = '本地文稿对齐通过'
             c['human_reasons']=human_reasons(c,review_data)
+            c['human_note'] = review_notes(c)[0]
             counts[c['category']] += 1
         runs = d.get('api_review_runs', {})
         if runs:
@@ -364,7 +420,9 @@ class Project:
                 if 'unreviewed_ids' in run:
                     run['unreviewed'] = sum(cid in eligible for cid in run['unreviewed_ids'])
         d['review_counts'] = counts
-        with_subtitle = {c.get('added_for_issue') for c in d['cues'] if not proposed(c)['deleted']}
+        from .generation import duplicate_unmatched_ids
+        duplicates = duplicate_unmatched_ids(self.data, d['episodes']) if d.get('mode') == 'generation' else set()
+        with_subtitle = {c.get('added_for_issue') for c in d['cues'] if not proposed(c)['deleted']} | duplicates
         for issue in d['issues']:
             issue['in_scope'] = issue_in_scope(self.data, issue)
             issue['pending_standalone'] = (issue['id'] not in with_subtitle and not issue.get('cue_id')
@@ -374,9 +432,30 @@ class Project:
                                                and issue_in_scope(self.data,i) and issue_pending(i)})
         counts['outside_scope'] = sum(not i.get('cue_id') for i in self.data['issues'])
         counts['extra_tasks'] = sum(not t.get('resolved') and task_in_scope(self.data,t) for t in self.data.get('review_tasks', []))
-        d['delivery_checks'] = self.export_checks(delivery=True, review_data=review_data,
+        d['delivery_checks'] = self.export_checks(delivery=True, review_data=review_data, duplicates=duplicates,
                                                   categories={c['id']: c['category'] for c in d['cues']})
+        from .quality import annotate
+        annotate(d)
         return d
+
+    def review_patch(self, episodes):
+        """Return episode slices when no cross-episode review dependency exists."""
+        d = self.data
+        if (not episodes or not episodes <= d['episodes'].keys() or d.get('review_tasks') or d.get('opinion_conflicts')
+                or d.get('api_review_runs') or any(c.get('opinions') for c in d['cues'])):
+            return None
+        if any(i.get('episode') not in d['episodes'] for i in d['issues']):
+            return None
+        scoped = copy.copy(self)
+        scoped.data = {**d, 'episodes': {ep: d['episodes'][ep] for ep in episodes},
+                       'cues': [c for c in d['cues'] if c['episode'] in episodes],
+                       'issues': [i for i in d['issues'] if i['episode'] in episodes],
+                       'generation': {**d.get('generation', {}), 'lines': [
+                           line for line in d.get('generation', {}).get('lines', []) if line['episode'] in episodes]},
+                       'history': [], 'ai_rounds': []}
+        view = scoped.snapshot()
+        return {**{k: view[k] for k in ('cues', 'issues', 'delivery_checks', 'quality', 'revision', 'saved_at', 'can_redo')},
+                'episodes': sorted(episodes), 'can_undo': self.undo_entry() is not None}
 
     def import_pairs(self, pairs):
         results = []
@@ -470,7 +549,7 @@ class Project:
             ep['source_srt'] = str(p.resolve())
         self.commit('重新定位素材', extra={'episode': episode, 'kind': kind})
 
-    def add_reference(self, path, kind):
+    def add_reference(self, path, kind, *, validate=None, commit=True):
         if kind not in ('script', 'names', 'terms'):
             raise UserError('未知资料类别')
         p = Path(path)
@@ -518,14 +597,24 @@ class Project:
             raise UserError('资料为空。')
         rid = uuid.uuid4().hex
         dest = self.root / 'originals' / 'references' / (rid + p.suffix.lower())
-        dest.parent.mkdir(exist_ok=True)
-        shutil.copy2(p, dest)
         extracted = dest.with_suffix('.extracted.txt')
-        extracted.write_text(text, encoding='utf-8')
-        self.data['references'].append({'id': rid, 'kind': kind, 'name': p.name, 'file': str(dest.relative_to(self.root)),
-                                         'text_file': str(extracted.relative_to(self.root)), 'fingerprint': fingerprint(dest, True),
-                                         'warning': warning})
-        self.commit('添加审查资料')
+        relative = extracted.relative_to(self.root)
+        validated = validate(text, relative.as_posix()) if validate else None
+        try:
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copy2(p, dest)
+            extracted.write_text(text, encoding='utf-8')
+            reference = {'id': rid, 'kind': kind, 'name': p.name, 'file': str(dest.relative_to(self.root)),
+                         'text_file': str(relative), 'fingerprint': fingerprint(dest, True), 'warning': warning}
+        except Exception:
+            discard_temp(dest)
+            discard_temp(extracted)
+            raise
+        self.data['references'].append(reference)
+        if commit:
+            self.commit('添加审查资料')
+            return
+        return reference, validated
 
     def edit(self, ids, action, values=None):
         values = values or {}
@@ -533,6 +622,29 @@ class Project:
         index = self.by_id()
         if not ids or any(cid not in index for cid in ids):
             raise UserError('没有有效选择，或条目ID不存在。')
+        screening = action == 'screening-editor'
+        if screening:
+            if len(ids) != 1:
+                raise UserError('请先选择一条字幕。')
+            if any(not isinstance(values.get(key), str) for key in ('text', 'start_input', 'end_input')):
+                raise UserError('请填写有效的字幕文字和时间码。')
+            from .review import category
+            from .terminology import context
+            cue = index[ids[0]]
+            row = copy.deepcopy(proposed(cue))
+            try:
+                row.update(text=str(values['text']), start_ms=parse_time(values['start_input']),
+                           end_ms=parse_time(values['end_input']))
+            except UserError:
+                action = 'editor'
+            else:
+                eligible = not row['deleted'] and category(cue, context(self)[0]) in (
+                    'approved', 'text_clear', 'ai_corrected')
+                collision = any(other['episode'] == cue['episode'] and other is not cue and
+                                any(not r['deleted'] and row['start_ms'] < r['end_ms'] and r['start_ms'] < row['end_ms']
+                                    for r in (accepted(other), proposed(other))) for other in self.data['cues'])
+                action = 'approve' if eligible and not collision and not validate_row(
+                    row, self.data['episodes'][cue['episode']]['duration_ms']) else 'editor'
         before, updated = [], []
         issues_before = None
         shifted = []
@@ -545,8 +657,11 @@ class Project:
                 cue.pop('draft_time_error', None)
                 cue.pop('draft_time_inputs', None)
             elif action == 'editor':
+                from .review import review_notes
                 row['text'] = str(values.get('text', row['text']))
-                cue['note'] = str(values.get('note', cue['note']))
+                note, generated = review_notes(cue)
+                cue['note'] = str(values.get('note', note))
+                cue['generated_reasons'] = generated
                 raw = {'start': str(values['start_input']), 'end': str(values['end_input'])}
                 try:
                     row['start_ms'], row['end_ms'] = parse_time(raw['start']), parse_time(raw['end'])
@@ -577,6 +692,15 @@ class Project:
                 suggestion['applied'] = True
                 cue.update(draft=row, status='pending')
             elif action == 'approve':
+                if screening or values.get('editor') is True:
+                    if len(ids) != 1:
+                        raise UserError('请先选择一条字幕。')
+                    from .review import review_notes
+                    note, generated = review_notes(cue)
+                    cue.update(note=str(values.get('note', note)), generated_reasons=generated)
+                    cue.pop('draft_time_error', None)
+                    row.update(text=str(values['text']), start_ms=parse_time(values['start_input']),
+                               end_ms=parse_time(values['end_input']))
                 if cue.get('draft_time_error'):
                     raise UserError('草稿时间尚未修复：' + cue['draft_time_error'])
                 if 'onset_target' in values:
@@ -621,7 +745,7 @@ class Project:
             from .review import overlap_ids
             replacement = {cue['id']: cue for cue in updated}
             approved_ids = set(replacement)
-            for episode in {cue['episode'] for cue in updated}:
+            for episode in {cue['episode'] for cue in updated if not screening}:
                 ordered = sorted((cue for cue in self.data['cues'] if cue['episode'] == episode
                                   and not accepted(replacement.get(cue['id'], cue))['deleted']),
                                  key=lambda cue: (accepted(cue)['start_ms'], cue['id']))
@@ -680,7 +804,10 @@ class Project:
         extra = {'review_tasks_before': tasks_before} if tasks_before != self.data.get('review_tasks', []) else {}
         if issues_before is not None:
             extra['issues_before'] = issues_before
-        self.commit('应用字幕时间建议' if action == 'apply-timing-suggestion' else action, before, extra)
+        label = '应用字幕时间建议' if action == 'apply-timing-suggestion' else action
+        if screening:
+            label = '审片修订' if action == 'approve' else '保存审片草稿'
+        self.commit(label, before, extra)
         if action == 'approve':
             return {'shifted': shifted}
 
@@ -694,6 +821,48 @@ class Project:
             return
         issue['candidate'] = candidate
         self.commit('保存候选台词')
+
+    def ignore_unmatched(self, ids):
+        from .review import issue_pending, issue_in_scope
+        if not isinstance(ids, list) or not ids or any(not isinstance(key, str) for key in ids):
+            raise UserError('请先勾选要忽略的未匹配片段。')
+        selected = set(ids)
+        linked = {cue.get('added_for_issue') for cue in self.data['cues'] if not proposed(cue)['deleted']}
+        issues = [issue for issue in self.data['issues'] if issue['id'] in selected and not issue.get('cue_id')
+                  and issue['id'] not in linked and issue_pending(issue) and issue_in_scope(self.data, issue)]
+        if len(issues) != len(selected):
+            raise UserError('所选片段已变化，请重新勾选。')
+        before = copy.deepcopy(self.data['issues'])
+        for issue in issues:
+            issue.update(resolved=True, resolution='人工确认不出字幕', resolved_at=time.time())
+        self.commit('确认未匹配片段不出字幕', extra={'issues_before': before})
+        return len(issues)
+
+    def adopt_unmatched(self, ids):
+        from .review import issue_pending, issue_in_scope
+        if not isinstance(ids, list) or not ids or any(not isinstance(key, str) for key in ids):
+            raise UserError('请先勾选要采纳的未匹配片段。')
+        selected = set(ids)
+        issues = [issue for issue in self.data['issues'] if issue['id'] in selected and not issue.get('cue_id')
+                  and issue_pending(issue) and issue_in_scope(self.data, issue)]
+        if len(issues) != len(selected):
+            raise UserError('所选片段已变化，请重新勾选。')
+        before = copy.deepcopy(self.data)
+        added = []
+        try:
+            for issue in issues:
+                if issue.get('timing_estimated') or '此范围由相邻字幕定位' in issue.get('message', ''):
+                    raise UserError('选中项包含未定位片段，请逐条核对时间后采纳。')
+                candidate = issue.get('candidate')
+                row = (dict(text=candidate['text'], start_ms=parse_time(candidate['start']), end_ms=parse_time(candidate['end']))
+                       if candidate else dict(text=issue.get('script_text') or issue.get('evidence_text') or issue.get('text') or
+                                              issue.get('recognized') or '', start_ms=issue['start_ms'], end_ms=issue['end_ms']))
+                added.append(self.add_cue(issue['episode'], row, issue['id'], True, commit=False))
+            self.commit('批量采纳未匹配片段', extra={'added': added, 'issues_before': before['issues']})
+        except Exception:
+            self.data = before
+            raise
+        return len(added)
 
     def review_timing_item(self, cue_id, issue_id):
         if bool(cue_id) == bool(issue_id):
@@ -867,7 +1036,7 @@ class Project:
             raise UserError('这段空白已有字幕或待试听片段，请重新选择。')
         return self.add_cue(episode, {'text': '', 'start_ms': start, 'end_ms': end}, empty_gap=True)
 
-    def add_cue(self, episode, row, issue_id=None, approve=False, *, empty_gap=False):
+    def add_cue(self, episode, row, issue_id=None, approve=False, *, empty_gap=False, commit=True):
         if episode not in self.data['episodes']:
             raise UserError('请先选择已导入的集数。')
         row = {k: row[k] for k in ('text', 'start_ms', 'end_ms')}
@@ -898,11 +1067,13 @@ class Project:
                 if any(not other['deleted'] and row['start_ms'] < other['end_ms'] and other['start_ms'] < row['end_ms']
                        for other in (accepted(existing), proposed(existing))):
                     raise UserError('候选时间与本集已有字幕重叠，请调整边界后再采纳。')
-            extra['issues_before'] = copy.deepcopy(self.data['issues'])
+            if commit:
+                extra['issues_before'] = copy.deepcopy(self.data['issues'])
             issue.update(resolved=True, resolution='已采纳为字幕')
             cue.update(accepted=row, draft=None, status='approved', confirmed_at=now())
         self.data['cues'].append(cue)
-        self.commit('采纳未匹配片段为字幕' if approve else '补字幕（待确认）', extra=extra)
+        if commit:
+            self.commit('采纳未匹配片段为字幕' if approve else '补字幕（待确认）', extra=extra)
         return cid
 
     def undo_entry(self, explain=False):
@@ -1087,10 +1258,10 @@ class Project:
     def validate_export(self, episodes=None, delivery=False):
         return [item['message'] for item in self.export_checks(episodes, delivery)]
 
-    def export_checks(self, episodes=None, delivery=False, *, review_data=None, categories=None):
+    def export_checks(self, episodes=None, delivery=False, *, review_data=None, categories=None, duplicates=None):
         from .review import category, issue_pending, issue_in_scope, task_in_scope
         from .terminology import context
-        from .generation import SUBTITLE_PUNCTUATION
+        from .generation import SUBTITLE_PUNCTUATION, duplicate_unmatched_ids
         import unicodedata
         if delivery and review_data is None:
             review_data, _ = context(self)
@@ -1150,9 +1321,13 @@ class Project:
                 previous = max(previous or 0, row['end_ms'])
         if delivery:
             index = self.by_id()
+            if duplicates is None:
+                duplicates = duplicate_unmatched_ids(self.data, wanted) if self.data.get('mode') == 'generation' else set()
             added_for_issue = {c['added_for_issue']: c for c in self.data['cues']
                                if c.get('added_for_issue') and not proposed(c)['deleted']}
             for issue in self.data['issues']:
+                if issue['id'] in duplicates:
+                    continue
                 linked_cue = index.get(issue.get('cue_id'))
                 scope = linked_cue['episode'] if linked_cue else str(issue.get('episode') or '')
                 retained = issue.get('triage', {}).get('result') == 'retained'
@@ -1176,7 +1351,31 @@ class Project:
                         task_id=task['id'], related_episodes=sorted(scope, key=episode_order))
         return errors
 
-    def srt_text(self, episode, *, join_short_gaps=False):
+    @staticmethod
+    def export_body(cue, text, layout):
+        text = text.strip()
+        if layout == 'keep' or '\n' not in text:
+            return text
+        source = cue.get('layout_source')
+        if (source and cue.get('original', {}).get('text') == text and
+                ''.join(source.split()) == ''.join(text.split())):
+            return source.strip()
+        if layout != 'all':
+            return text
+        # Explicit opt-in for legacy/manual text of unknown origin.
+        lines = text.splitlines()
+        out = lines[0].strip()
+        for line in lines[1:]:
+            line = line.strip()
+            if not line:
+                continue
+            if out and out[-1] not in "([{-/‘“" and line[0] not in ".,!?;:)]}，。？！；：、’”'" and not re.search(
+                    r'[\u3400-\u9fff，。！？、；：」』「『（）]', out[-1]+line[0]):
+                out += ' '
+            out += line
+        return out
+
+    def srt_text(self, episode, *, join_short_gaps=False, layout='keep'):
         blocks, mapping = [], []
         rows = sorted((c for c in self.data['cues'] if c['episode'] == episode), key=lambda c: (accepted(c)['start_ms'], c['id']))
         active = [c for c in rows if not accepted(c)['deleted']]
@@ -1194,7 +1393,7 @@ class Project:
             if not row['deleted']:
                 n += 1
                 end = joined.get(c['id'], row['end_ms'])
-                blocks.append(f'{n}\n{stamp(row["start_ms"])} --> {stamp(end)}\n{row["text"].strip()}\n')
+                blocks.append(f'{n}\n{stamp(row["start_ms"])} --> {stamp(end)}\n{self.export_body(c,row["text"],layout)}\n')
             mapping.append({'stable_id': c['id'], 'original_number': c['source_number'], 'exported_number': None if row['deleted'] else n,
                             'merged_ids': c.get('merged_ids'), 'merged_into': c.get('merged_into')})
         return '\n'.join(blocks), mapping

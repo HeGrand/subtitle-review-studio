@@ -8,6 +8,10 @@ contextBridge.exposeInMainWorld('subtitleDesktop',{
  reviewMagnet:enabled=>ipcRenderer.invoke('subtitle:review-magnet',enabled),
  pickPath:(kind,initial)=>ipcRenderer.invoke('subtitle:pick-path',kind,initial),
  openFolder:directory=>ipcRenderer.invoke('subtitle:open-folder',directory),
+ checkUpdate:()=>ipcRenderer.invoke('subtitle:update-check'),
+ downloadUpdate:()=>ipcRenderer.invoke('subtitle:update-download'),
+ installUpdate:()=>ipcRenderer.invoke('subtitle:update-install'),
+ updateResult:()=>ipcRenderer.invoke('subtitle:update-result'),
  onCloseRequested:callback=>{ipcRenderer.on('subtitle:close-request',()=>callback());},
  finishClose:()=>ipcRenderer.send('subtitle:close-ready'),
  cancelClose:()=>ipcRenderer.send('subtitle:close-cancel')

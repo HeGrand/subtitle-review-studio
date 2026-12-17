@@ -51,7 +51,8 @@ def choose_backend(model,download_model,run_probe,notify=lambda message:None,clo
         profile['message']='未检测到可用 NVIDIA GPU，使用 CPU'
     else:
         for device in ('cuda','cpu'):
-            notify('首次自动测速：'+('GPU' if device=='cuda' else 'CPU')+'，使用相同音频和识别参数；之后复用结果')
+            notify(('正在首次初始化显卡环境并测速' if device=='cuda' else '正在首次加载 CPU 识别模型并测速')
+                   +'，可能需要 1–2 分钟。后续集数会复用测速结果，通常会更快。')
             try:profile['measurements'][device]=run_probe(device)
             except InterruptedError:raise
             except Exception as exc:profile['measurements'][device]={'error':str(exc)[-700:]}

@@ -15,7 +15,7 @@ import wave
 import uuid
 from pathlib import Path
 
-from .core import APP_ROOT, UserError, atomic_json, read_json, same_file, digest, now
+from .core import APP_ROOT, UserError, atomic_json, read_json, replace_file, same_file, digest, now
 
 
 def ffmpeg_exe():
@@ -168,13 +168,17 @@ class Processor:
         if self.active():
             raise UserError('任务尚未停止，请稍后重试；当前项目未切换。')
 
-    def start(self, project, episodes, model_path='', download_model='small', *, skip_missing=False):
+    def start(self, project, episodes, model_path='', download_model='small', *, skip_missing=False, rematch=False):
         if self.active():
             raise UserError('已有本地任务正在运行。')
         if not episodes or not set(episodes) <= set(project.data['episodes']):
             raise UserError('请选择要处理的集数。')
         generating = project.data.get('mode') == 'generation'
-        if generating:
+        if rematch:
+            from .generation import has_generated
+            if not generating or len(episodes) != 1 or not has_generated(project, episodes[0]):
+                raise UserError('请选择一集已有字幕的生成项目重新匹配。')
+        elif generating:
             from .generation import has_generated
             episodes = [ep for ep in episodes if not has_generated(project, ep)]
             if not episodes:
@@ -198,20 +202,25 @@ class Processor:
             project.save()
         if generating:
             from .generation_jobs import run_generation
-            self.thread = threading.Thread(target=run_generation, args=(self, project, episodes, model_path, download_model), daemon=True)
+            self.thread = threading.Thread(target=run_generation, args=(self, project, episodes, model_path, download_model),
+                                           kwargs={'rematch': True} if rematch else {}, daemon=True)
         else:
             self.thread = threading.Thread(target=self._run, args=(project, episodes, model_path, download_model), daemon=True)
         self.thread.start()
         if skip_missing:
             return {'episodes': episodes, 'missing': missing}
 
-    def update(self, project, ep, **values):
+    def update(self, project, ep, *, report_only_on_io_error=False, **values):
         with self.mutex:
             job = project.data['jobs'].setdefault(ep, {})
             if all(job.get(k) == v for k, v in values.items()):
                 return
             job.update(values)
-            project.save()
+            try:
+                project.save()
+            except OSError:
+                if not report_only_on_io_error:
+                    raise
 
     def execute_child(self,command,project,key,status_path=None,timeout=None):
         self.child=subprocess.Popen(command,cwd=APP_ROOT,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -262,7 +271,7 @@ class Processor:
                         raise UserError('源素材指纹变化，请新建版本，未复用旧审核结果。')
                     temp = project.root / 'cache/tmp' / (key + '.wav')
                     run_media(['-y', '-i', source, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', temp], self.stop)
-                    os.replace(temp, audio)
+                    replace_file(temp, audio)
                 with wave.open(str(audio), 'rb') as w:
                     duration = w.getnframes() / w.getframerate()
                 with self.mutex:
@@ -303,7 +312,7 @@ class Processor:
                     if not clip.exists():
                         temp = project.root / 'cache/tmp' / (issue['id'] + '.wav')
                         run_media(['-y', '-ss', s, '-i', audio, '-t', end - s, '-c:a', 'pcm_s16le', temp], self.stop)
-                        os.replace(temp, clip)
+                        replace_file(temp, clip)
                     issue.update(clip=str(clip.relative_to(project.root)), clip_start_ms=round(s * 1000))
                 with self.mutex:
                     old = {i['id']: i for i in project.data['issues'] if i['episode'] == key}

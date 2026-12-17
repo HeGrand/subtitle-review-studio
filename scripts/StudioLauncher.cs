@@ -11,6 +11,24 @@ internal static class StudioLauncher
         try
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
+            string guard = Path.Combine(root, @".runtime\update.guard");
+            if (File.Exists(guard))
+            {
+                try
+                {
+                    using (var probe = File.Open(guard, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                    {
+                        probe.Lock(0, 1);
+                        probe.Unlock(0, 1);
+                    }
+                }
+                catch (IOException)
+                {
+                    MessageBox.Show("字幕工作室正在安装更新，请稍候。", "字幕工作室",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 1;
+                }
+            }
             string desktop = Path.Combine(root, "desktop");
             string electron = Path.Combine(root, @".runtime\desktop\electron.exe");
             if (!File.Exists(electron))

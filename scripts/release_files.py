@@ -7,7 +7,7 @@ from pathlib import Path
 from build_launcher import build_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
-IGNORE = shutil.ignore_patterns('__pycache__', '*.pyc', '*.map', '*.log', '*.tmp', '*.whl', 'direct_url.json')
+IGNORE = shutil.ignore_patterns('bench_baseline.py','bench_jobs.py','__pycache__', '*.pyc', '*.map', '*.log', '*.tmp', '*.whl', 'direct_url.json')
 
 
 def release_version():

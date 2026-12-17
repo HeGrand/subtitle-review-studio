@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Dialog from '@radix-ui/react-dialog';
 import { version } from '../package.json';
-import { AudioLines, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard, FileText, Film, FolderOpen, Plus, RotateCcw, Settings2, X } from 'lucide-react';
+import { AudioLines, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clapperboard, Clipboard, FileText, Film, FolderOpen, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 import { compareEpisodes, episodeFromFilename, episodeId, extractionPrompt, filename, request, stripFence } from './api';
-import type { AppSettings, AppState, Language, Project } from './api';
+import type { AppSettings, AppState, Language, Project, UpdateState } from './api';
 import { ReviewPage } from './ReviewPage';
 import type { ReviewGuard, ReviewSaveStatus } from './ReviewPage';
 import { ExportPage } from './ExportPage';
@@ -18,17 +18,41 @@ import './style.css';
 import './review.css';
 import './export.css';
 import './dialogs.css';
+import { BatchManuscript } from './BatchManuscript';
 
 type Draft = { project: string; episode: string; language: Language; text: string };
 type Binding = { path: string; episode: string; reason?: string };
-type Modal = 'create' | 'open' | 'settings' | 'rematch' | 'bindings' | 'tools' | 'batch' | 'episode' | 'manuscript-ai' | 'review-create' | 'match-settings' | 'finish';
+type ReviewPatch = Pick<Project,'cues'|'issues'|'delivery_checks'|'quality'|'revision'|'saved_at'|'can_undo'|'can_redo'> & {episodes:string[]};
+type View = 'generate' | 'review' | 'screening' | 'export';
+type Modal = 'flow' | 'create' | 'open' | 'settings' | 'rematch' | 'bindings' | 'tools' | 'batch' | 'episode' | 'batch-ai' | 'manuscript-ai' | 'review-create' | 'match-settings' | 'finish' | 'update';
 type GenerationVersion = {id:string;at:string;rows:{text:string; start_ms:number; end_ms:number}[]};
 const empty: AppState = { project: null, recent: [], models: [], processing: false };
 const desktop = window.subtitleDesktop;
 const episodeOrder = (p: Project) => [...new Set([...Object.keys(p.episodes), ...Object.keys(p.generation?.episode_source ?? {})])].sort(compareEpisodes);
 
+function hasRepeatedPassage(text: string) {
+  const lines = text.split(/\r?\n/).map(line=>line.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'')).filter(Boolean);
+  const starts = new Map<string,number[]>();
+  return lines.some((line,second)=>{
+    const previous = starts.get(line) ?? [];
+    const copy = previous.some(first=>{
+      const distance = second-first;
+      if (distance < 3 || distance > lines.length-second+2) return false;
+      let length = 1;
+      while (length < distance && second+length < lines.length && lines[first+length] === lines[second+length]) length++;
+      return length >= 3 && distance-length <= 2 && new Set(lines.slice(first,first+length)).size >= 3;
+    });
+    starts.set(line,[...previous,second]);
+    return copy;
+  });
+}
+
 function Workbench() {
   const [state, setState] = useState(empty);
+  const [appUpdate, setAppUpdate] = useState<UpdateState>();
+  const [updateBusy, setUpdateBusy] = useState<'check'|'download'>();
+  const [updateMessage, setUpdateMessage] = useState<{message?:string; error?:string} | null>(null);
+  const updateInProgress = useRef(false);
   const current = useRef(empty);
   const serial = useRef(0);
   const active = useRef(false);
@@ -36,7 +60,7 @@ function Workbench() {
   const draftRef = useRef<Draft | null>(null);
   const closeHandler = useRef<() => void>(() => {});
   const reviewGuard = useRef<ReviewGuard>(null);
-  const [view, setView] = useState<'generate' | 'review' | 'export'>(() =>
+  const [view, setView] = useState<View>(() =>
     new URLSearchParams(location.search).get('view') === 'export' ? 'export' : 'generate');
   const [repairTarget, setRepairTarget] = useState<ExportProblem>();
   const [exportScopes, setExportScopes] = useState<Record<string,string>>({});
@@ -62,7 +86,9 @@ function Workbench() {
   const [model, setModel] = useState(() => localStorage.getItem('subtitle-workbench-model') ?? '');
   const [theme, setTheme] = useState(() => localStorage.getItem('subtitle-workbench-theme') ?? 'dark');
   const [notice, setNotice] = useState('');
-  const [batch, setBatch] = useState<{project:string; episodes:string[]; missing:string[]}>();
+  const [retry,setRetry] = useState<string[]>();
+  const completion=useRef({shown:false});
+  const [batch, setBatch] = useState<{failures?:Record<string,string>;project:string; episodes:string[]; missing:string[]}>();
   const [error, setError] = useState('');
   const [modalError, setModalError] = useState('');
   const [versions, setVersions] = useState<GenerationVersion[]>([]);
@@ -83,6 +109,7 @@ function Workbench() {
   const script = p?.references.find(row => row.id === p.generation?.reference_id);
   const lines = p?.generation?.lines?.filter(item => item.episode === ep && item.language === lang) ?? [];
   const manuscript = draft?.project === p?.project_id && draft?.episode === ep && draft?.language === lang ? draft.text : lines.map(item => item.text).join('\n');
+  const repeatedPassage = useMemo(()=>hasRepeatedPassage(manuscript),[manuscript]);
   const hasText = Boolean(manuscript.trim());
   const episodesWithCues = new Set(p?.cues.map(cue => cue.episode));
   const generated = (id: string) => Boolean(p?.episodes[id]?.original_srt || episodesWithCues.has(id));
@@ -97,6 +124,7 @@ function Workbench() {
   const batchJobs = batchRun?.episodes.map(id => p?.jobs[id]) ?? [];
   const batchDone = batchJobs.filter(job => job?.status === 'done').length;
   const batchFailed = batchJobs.filter(job => job?.status === 'failed').length;
+  const skipped = Object.keys(batchRun?.failures ?? {}).length + (batchRun?.missing.length ?? 0);
   const batchProgress = batchJobs.reduce((sum,job) => sum + (job?.status === 'failed' ? 100 : job?.progress ?? 0),0);
   const alreadyGenerated = generated(ep);
   const job = p?.jobs[ep];
@@ -153,6 +181,12 @@ function Workbench() {
   }, [draft, locked, connected]);
   useEffect(() => { desktop?.onCloseRequested(() => closeHandler.current()); }, []);
   useEffect(() => {
+    if (!desktop) return;
+    void desktop.updateResult?.().then(setUpdateMessage).catch(()=>{});
+    const timer = window.setTimeout(() => void updateAction('check', true), 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  useEffect(() => {
     if (!copyFeedback) return;
     const timer = window.setTimeout(() => setCopyFeedback(null), 3000);
     return () => clearTimeout(timer);
@@ -165,6 +199,21 @@ function Workbench() {
 
   function setLocalDraft(value: Draft | null) { draftRef.current = value; setDraft(value); }
   function showDialog(value: Modal) { setModalError(''); setModal(value); }
+  async function updateAction(action: 'check'|'download'|'install', quiet = false) {
+    if (!desktop || updateInProgress.current) return;
+    updateInProgress.current = true;
+    if (action !== 'install') setUpdateBusy(action);
+    if (!quiet) setUpdateMessage(null);
+    try {
+      if (action === 'install') await desktop.installUpdate();
+      else setAppUpdate(await (action === 'check' ? desktop.checkUpdate() : desktop.downloadUpdate()));
+    } catch (error) {
+      if (!quiet) setUpdateMessage({error: (error as Error).message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')});
+    } finally {
+      updateInProgress.current = false;
+      setUpdateBusy(undefined);
+    }
+  }
   function changeModel(value: string) { setModel(value); localStorage.setItem('subtitle-workbench-model', value); }
   async function mutate<T = unknown>(route: string, data: object) {
     const project = current.current.project;
@@ -179,13 +228,22 @@ function Workbench() {
     try {
       const project = current.current.project;
       if (!project) throw Error('请重新打开项目。');
-      const response = await request<{result:unknown;project?:Project}>(route, {
+      const response = await request<{result:unknown;project?:Project;patch?:ReviewPatch}>(route, {
         ...body, project_id: project.project_id, revision: project.revision, return_project: true,
       });
-      if (!response.project) throw Error('本机服务版本较旧，请重启后检查已写入的进度。');
-      const next = {...current.current,project:response.project};
+      let updated = response.project;
+      if (response.patch) {
+        const {episodes,cues,issues,delivery_checks,...metadata} = response.patch;
+        const affected = new Set(episodes);
+        updated = {...project,...metadata,quality:{...project.quality,...response.patch.quality},
+          cues:[...project.cues.filter(cue=>!affected.has(cue.episode)),...cues],
+          issues:[...project.issues.filter(issue=>!affected.has(issue.episode)),...issues],
+          delivery_checks:[...project.delivery_checks.filter(item=>!item.episode || !affected.has(item.episode)),...delivery_checks]};
+      }
+      if (!updated) throw Error('本机服务版本较旧，请重启后检查已写入的进度。');
+      const next = {...current.current,project:updated};
       current.current = next; setState(next);
-      return {result:response.result,project:response.project};
+      return {result:response.result,project:updated};
     } catch (failure) {
       try { await refresh(); } catch { setConnected(false); }
       throw failure;
@@ -224,9 +282,11 @@ function Workbench() {
   async function leaveReview() { return await (reviewGuard.current?.flush() ?? true); }
   async function newProject() { if (await leaveReview()) {setFolder(''); setProjectName(''); showDialog('create');} }
   async function openPicker() { if (await leaveReview()) {setFolder(''); showDialog('open');} }
-  async function switchView(next: 'review' | 'generate' | 'export') {
+  async function switchView(next: View) {
+    const reviewEpisode = reviewGuard.current?.episode();
     if (next === view || !await leaveReview()) return;
     if (next !== 'generate' && !await run(saveDraft)) return;
+    if (reviewEpisode && (next === 'screening' || next === 'review')) setEpisode(reviewEpisode);
     setRepairTarget(undefined);
     setView(next);
   }
@@ -248,7 +308,7 @@ function Workbench() {
   async function openProject(path: string, name?: string, mode = 'generation') {
     await saveDraft();
     await request(name === undefined ? 'open' : 'create', {folder: path, name, mode});
-    await refresh(); setEpisode(''); setScriptPath(''); setModal(null); setRepairTarget(undefined); setView('generate');
+    await refresh(); completion.current={shown:false};setBatch(undefined);setEpisode(''); setScriptPath(''); setModal(null); setRepairTarget(undefined); setView('generate');
   }
   async function openTools(tool: Tool, target = reviewGuard.current?.episode() ?? ep, cueId?: string) {
     if (!await leaveReview()) return;
@@ -344,43 +404,61 @@ function Workbench() {
     if (!media?.media) throw Error('请先为这集添加视频。');
     const chosenModel = model || state.models[0] || '';
     setModal(null);
-    if (rematching) {
-      await mutate('generation-reset-episode', {episode: ep});
-      setNotice('旧字幕、草稿和审查记录已归档到项目的 history 文件夹。');
-    }
-    try { await mutate('process', {episodes:[ep], model:chosenModel}); }
+    try { await mutate('process', {episodes:[ep], model:chosenModel, rematch:rematching}); }
     catch (failure) {
-      if (rematching) throw Error('旧版已归档。重跑启动失败，可以点击开始重试。' + (failure as Error).message);
+      if (rematching) throw Error('重新匹配未能启动，原字幕已完整保留。' + (failure as Error).message);
       throw failure;
     }
   }
+  function openFlow(ids?:string[]) {
+    void run(async()=>{await saveDraft();setRetry(ids);showDialog('flow');});
+  }
+  async function launch(episodes:string[], failures:Record<string,string>) {
+    const latest = current.current.project;
+    if (!p || latest?.project_id !== p.project_id) throw Error('项目已切换，请重新选择。');
+    const result = await mutate<{episodes:string[];missing:string[]}>('process',
+      {episodes,model:model || state.models[0] || '',skip_missing:true,require_lines:true});
+    completion.current={shown:false};setBatch({...result,failures,project:p.project_id});
+    setModal(null);
+    if(result.episodes.length) setEpisode(result.episodes[0]);
+  }
+  const retryIds = batchRun?.failures ? [...Object.keys(batchRun.failures ?? {}),...batchRun.missing,
+    ...batchRun.episodes.filter(id=>p?.jobs[id]?.status!=='done')].filter(id=>!generated(id)) : [];
   async function startBatch() {
     await saveDraft();
     if (!batchEpisodes.length) throw Error('没有可以批量处理的集数。');
     if (!p) return;
     const result = await mutate<{episodes:string[]; missing:string[]}>('process',
       {episodes:batchEpisodes, model:model || state.models[0] || '', skip_missing:true});
-    setBatch({...result,project:p.project_id});
+    completion.current={shown:false};setBatch({...result,project:p.project_id});
     setModal(null);
     if (result.episodes[0]) setEpisode(result.episodes[0]);
     setNotice(result.episodes.length ? '已加入 ' + result.episodes.length + ' 集，按队列顺序生成。' : '所选视频均缺失，请重新定位视频。');
   }
 
   const scopeKey = 'subtitle-export-scope:' + (p?.project_id ?? '');
-  return <div className={'studio' + (view === 'review' && p ? ' studio-review' : '')}>
+  const reviewing = view === 'review' || view === 'screening';
+  return <div className={'studio' + (reviewing && p ? ' studio-review' : '')}>
     <header className="topbar">
       <div className="identity"><img src="/studio.svg" width="32" height="32" alt=""/><strong>字幕工作室</strong><small className="studio-version">v{version}</small><span className="project-name" title={p?.root}>{p?.name ?? '未打开项目'}</span></div>
       <nav aria-label="工作台">
         <button className={view === 'generate' ? 'nav-active' : undefined} aria-current={view === 'generate' ? 'page' : undefined} disabled={busy} onClick={() => void switchView('generate')}><Film size={16}/>{p && !generation ? '素材与初查' : '生成'}</button>
         <button className={view === 'review' ? 'nav-active' : undefined} aria-current={view === 'review' ? 'page' : undefined} disabled={!p || busy} onClick={() => void switchView('review')}><AudioLines size={16}/>听改</button>
+        <button className={view === 'screening' ? 'nav-active' : undefined} aria-current={view === 'screening' ? 'page' : undefined} disabled={!p || busy} onClick={() => void switchView('screening')}><Clapperboard size={16}/>审片</button>
         <button className={view === 'export' ? 'nav-active' : undefined} aria-current={view === 'export' ? 'page' : undefined} disabled={!p || busy} onClick={() => void switchView('export')}><ArrowDownToLine size={16}/>导出</button>
       </nav>
-      <div className="top-actions"><span className="save-label" role="status">{view === 'review' ? {saved:'已保存至项目',pending:'草稿待保存',saving:'正在保存草稿',failed:'草稿保存失败'}[reviewSaveStatus] : draft ? (busy || saving ? '正在保存文稿' : '文稿待保存') : p ? '已保存至项目' : connected ? '本机服务已连接' : '正在连接'}</span>
+      <div className="top-actions"><span className="save-label" role="status">{reviewing ? {saved:'已保存至项目',pending:'草稿待保存',saving:'正在保存草稿',failed:'草稿保存失败'}[reviewSaveStatus] : draft ? (busy || saving ? '正在保存文稿' : '文稿待保存') : p ? '已保存至项目' : connected ? '本机服务已连接' : '正在连接'}</span>
         <button className="icon" title="打开项目" aria-label="打开项目" disabled={locked} onClick={() => void openPicker()}><FolderOpen size={17}/></button>
         <button className="icon" title="设置" aria-label="设置" onClick={() => showDialog('settings')}><Settings2 size={17}/></button>
+        {desktop && appUpdate?.state !== 'unavailable' && <button className={appUpdate?.state === 'available' || appUpdate?.state === 'ready' ? 'active' : 'icon'}
+          title="软件更新" aria-label="软件更新" onClick={() => showDialog('update')}><ArrowDownToLine size={17}/>
+          {(appUpdate?.state === 'available' || appUpdate?.state === 'ready') && '有更新'}</button>}
       </div>
     </header>
-    {view === 'review' && p ? <ReviewPage key={p.project_id+':'+(repairTarget?.cue_id ?? repairTarget?.issue_id ?? '')} project={p} initialEpisode={ep} repairTarget={repairTarget}
+    {reviewing && p ? <ReviewPage key={p.project_id+':'+view+':'+(repairTarget?.cue_id ?? repairTarget?.issue_id ?? '')}
+      round={batchRun?.episodes} completion={completion.current} openScreening={()=>void switchView('screening')}
+      incomplete={state.processing || Boolean(batchRun && (skipped || batchDone!==batchJobs.length))}
+      screening={view === 'screening'} project={p} initialEpisode={ep} repairTarget={repairTarget}
       guard={reviewGuard} write={reviewWrite} onSaveStatus={setReviewSaveStatus}
       disabled={locked} modalOpen={Boolean(modal)} openTool={(tool,target,cueId) => void openTools(tool,target,cueId)}
       openExport={() => void switchView('export')} repair={repairExport}/> :
@@ -412,6 +490,10 @@ function Workbench() {
         <div className="section-heading"><h2>集数</h2><span>{videoOrder.length} 集已加入</span></div>
         <button className="add-video" disabled={locked || !connected} onClick={() => void run(async () => { if (desktop) await addPaths(await desktop.pickVideos()); })}>
           <Plus size={17}/><span>添加视频<small>支持多选或拖入此处</small></span></button>
+        <button className="batch-generate primary" disabled={locked || !connected || !pendingVideos.length}
+          onClick={()=>openFlow()}>一键全流程生成</button>
+        <button className="batch-generate" disabled={locked || !connected || !order.some(id => p.generation?.episode_source?.[id]?.length)}
+          onClick={() => void run(async () => { await saveDraft(); showDialog('batch-ai'); })}><Clipboard size={16}/>批量 AI 文稿</button>
         <button className="batch-generate" disabled={locked || !connected || !pendingVideos.length} onClick={() => void run(async () => {
           await saveDraft();
           setIncludeAudioBatch(false);
@@ -428,13 +510,23 @@ function Workbench() {
         </details>
         {batchRun && <div className="batch-progress" role="status" aria-label="批量生成总进度">
           {batchJobs.length > 0 && <>
+            {batchRun.failures && <span>全流程 · 选中 {batchJobs.length+skipped} 集 · 文稿失败或缺素材 {skipped} 集</span>}
             <span>批量进度 · 已完成 {batchDone} / {batchJobs.length} 集{batchFailed ? ' · '+batchFailed+' 集失败' : ''}
               {!state.processing && batchDone+batchFailed < batchJobs.length ? ' · 已暂停' : ''}</span>
             <progress aria-label="批量生成百分比" max={batchJobs.length*100} value={batchProgress}/>
+            {batchRun.failures && batchDone>0 && <details><summary>已质检 {batchDone} 集</summary>
+              {batchRun.episodes.filter(id=>p.jobs[id]?.status==='done').map(id=><p key={id}>
+                {id} · 阻断 {p.quality?.[id]?.block ?? 0} · 建议 {p.quality?.[id]?.review ?? 0} · 低风险 {p.quality?.[id]?.low ?? 0}
+              </p>)}
+            </details>}
             {state.processing && <button disabled={busy} onClick={() => void run(async () => {await request('pause', {}); await refresh();})}>暂停批量任务</button>}
           </>}
+          {Object.entries(batchRun.failures ?? {}).map(([id,why])=><p className="error" key={id}>{id} 文稿失败 · {why}</p>)}
+          {!state.processing && retryIds.length>0 && <button disabled={locked} onClick={()=>openFlow(retryIds)}>继续 / 重试未完成集</button>}
           {batchRun.missing.length > 0 && <p>已跳过缺失视频的集数 · {batchRun.missing.join('、')}。重新定位素材后可再次生成。</p>}
         </div>}
+        {p.quality?.[ep] && generated(ep) && <button disabled={busy} className="batch-generate" onClick={()=>void switchView('review')}>
+          质检 · 阻断 {p.quality[ep].block} · 建议 {p.quality[ep].review ?? 0} · 低风险 {p.quality[ep].low ?? 0}</button>}
         {videoOrder.length > 0 && <label className="queue-picker">当前集数<select value={media?.media ? ep : ''} onChange={event => { const value = event.target.value; void run(() => selectEpisode(value)); }} disabled={busy}>
           {!media?.media && <option value="" disabled>选择已添加的视频</option>}{videoOrder.map(id => <option key={id} value={id}>第 {id} 集</option>)}</select></label>}
         <div className="queue-rows">{videoOrder.map(id => <button key={id} aria-pressed={id === ep} className={id === ep ? 'selected' : ''} disabled={busy} onClick={() => void run(() => selectEpisode(id))}>
@@ -468,13 +560,15 @@ function Workbench() {
           <FileText size={19}/><div><h2>项目剧本</h2><p title={scriptPath}>{scriptPath || (script ? (script.name || script.original_name || filename(script.path || '已导入剧本')) + ' · ' + Object.keys(p.generation?.episode_source ?? {}).length + ' 集' : '可拖入 DOCX / TXT / Markdown / 文字 PDF')}</p></div>
           <button disabled={!canChooseScript} onClick={() => void run(async () => { const path = await desktop?.pickPath('reference', scriptPath); if (path) setScriptPath(path); })}>选择剧本</button>
           <button disabled={!canChooseScript || !scriptPath} onClick={() => void run(async () => {
-            await saveDraft();
-            const result = await mutate<{episodes: string[];lines:number}>('generation-script', {path:scriptPath});
-            setScriptPath(''); setNotice('已提取 ' + result.episodes.length + ' 集 · ' + result.lines + ' 段台词。');
+            try {
+              const result = await mutate<{episodes: string[];lines:number}>('generation-script', {path:scriptPath});
+              setNotice('已提取 ' + result.episodes.length + ' 集 · ' + result.lines + ' 段台词。');
+            } finally { setScriptPath(''); }
           })}>导入并按集提取</button>
         </section>
         <section className="manuscript"><div className="section-heading"><div><h2>本集文稿</h2>
           <p>{draft || p.generation?.edited_lines?.includes(ep + ':' + lang) ? '来源 · 手动编辑 / 粘贴' : source?.length ? '来源 · 项目剧本按集提取' : '粘贴台词后按文稿匹配，留空则按音频识别。'}</p></div><span>{manuscript.split(/\r?\n/).filter(line => line.trim()).length} 行</span></div>
+          {repeatedPassage && <p className="review-reason" role="status">发现重复段落，匹配时会跳过重复副本。可在本集文稿中核对。</p>}
           <textarea value={manuscript} aria-label="本集文稿" spellCheck={false} disabled={!canEdit} placeholder="每行填写一条字幕"
             onChange={event => setLocalDraft({project:p.project_id,episode:ep,language:lang,text:event.target.value})}
             onPaste={event => {
@@ -491,7 +585,19 @@ function Workbench() {
           <span className={feedback?.failed ? 'error' : undefined} role="status">{feedback ? (feedback.failed ? '复制失败，请重试' : '已复制本集剧本和提示词。') : alreadyGenerated ? '本集已有字幕，文稿已锁定' : '文稿自动保存'}</span></div>
         </section>
         {job && <section className="job" aria-label="生成进度" aria-live="polite"><div className="section-heading"><strong>{job.message || media?.local_status || '生成中'}</strong><span>{job.device ? '识别设备 ' + job.device.toUpperCase() + ' · ' : ''}{job.progress ?? 0}%</span></div>
-          <progress max={100} value={job.progress ?? 0}/>{job.error && <p className="error">{job.error.title}。{job.error.action}</p>}</section>}
+          <progress max={100} value={job.progress ?? 0}/>{job.error && <>
+            <p className="error">{job.error.title}。{job.error.action}</p>
+            {job.error.detail && <details className="job-error-details"><summary>错误详情</summary>
+              <button type="button" onClick={async () => {
+                try {
+                  if (desktop) await desktop.copyText(job.error!.detail);
+                  else await navigator.clipboard.writeText(job.error!.detail);
+                  setNotice('已复制错误详情。');
+                } catch { setError('复制失败，可展开并手动复制错误详情。'); }
+              }}>复制错误详情</button>
+              <pre>{job.error.detail}</pre>
+            </details>}
+          </>}</section>}
         {error ? <p className="error notification" role="alert"><CircleAlert size={16}/>{error}</p> : notice ? <p className="notification" role="status"><Check size={16}/>{notice}</p> : null}
         <footer className="work-footer" aria-live="polite">
           <span>{state.processing ? (job?.status === 'running' ? '本集正在生成' : '生成队列运行中') : !media?.media ? '缺少视频，请为本集添加视频。' : alreadyGenerated ? p.versioned_episodes?.includes(ep) ? '已有归档版本' : '本集字幕已就绪' : hasText ? '本集视频和文稿已就绪' : '文稿为空，将直接识别音频'}</span>
@@ -506,13 +612,16 @@ function Workbench() {
     </main>}
     <footer className="statusbar"><span>语音在本机处理</span><button disabled={locked || !connected} onClick={newProject}>新建生成项目</button></footer>
     <Dialog.Root open={Boolean(modal)} onOpenChange={open => { if (!open && !busy) setModal(null); }}>
-      <Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className={'dialog'+(modal === 'settings' || modal === 'tools' ? ' dialog-wide' : '')}>
+      <Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className={'dialog'+(modal === 'settings' || modal === 'flow' || modal === 'batch-ai' || modal === 'tools' ? ' dialog-wide' : '')}>
         <Dialog.Title asChild><h2>{{create:'新建生成项目','review-create':'新建已有字幕审查项目',open:'打开项目',settings:'工作台设置',rematch:'重新匹配第 ' + ep + ' 集',
-          bindings:'确认视频集数',batch:'批量文稿匹配',episode:'第 '+ep+' 集管理','manuscript-ai':'AI 文稿工具','match-settings':'匹配与断句设置',
+          flow:'一键全流程生成',bindings:'确认视频集数',batch:'批量文稿匹配','batch-ai':'批量 AI 文稿',episode:'第 '+ep+' 集管理','manuscript-ai':'AI 文稿工具','match-settings':'匹配与断句设置',update:'软件更新',
           tools:activeTool ? toolTitles[activeTool.tool] : '听改工具',finish:'完成并关闭项目'}[modal!]}</h2></Dialog.Title>
         <Dialog.Close asChild><button disabled={busy} className="icon dialog-close" aria-label="关闭"><X size={18}/></button></Dialog.Close>
-        <Dialog.Description className="dialog-description">{modal === 'rematch' ? '本集当前字幕、草稿和审查记录会先归档，再用已保存的本集文稿重新生成。' :
+        <Dialog.Description className="dialog-description">{modal === 'rematch' ? '将使用已保存的本集文稿重新生成。生成成功后才归档当前字幕、草稿和审查记录。' :
           modal === 'bindings' ? '支持 38、38A、38B 等集数，留空即可跳过。' : modal === 'settings' ? '管理导出、AI 接口和工作台偏好。' :
+          modal === 'update' ? '检查和下载更新需要联网。识别模型、CUDA 组件及项目继续使用本机文件。' :
+          modal === 'flow' ? '选集 → 整理文稿 → 批量匹配 → 自动质检。已生成的集数不会覆盖。' :
+          modal === 'batch-ai' ? '默认选择已添加视频且未手改的集数。可直接调用已保存的 AI 接口，也可复制给外部 AI 后整批粘贴。' :
           modal === 'batch' ? '按集数顺序处理，每集使用各自的文稿。已生成的集数会跳过。' :
           modal === 'episode' ? '管理本集素材、归档版本与队列。' :
           modal === 'match-settings' ? '应用于后续生成。' :
@@ -529,6 +638,25 @@ function Workbench() {
         {modal === 'settings' && <SettingsPanel {...{state,theme,locked,busy,run}} modelPath={model}
           onSave={(config,value)=>{if(config.workbench_theme) setTheme(config.workbench_theme);
             changeModel(value);setSettingsVersion(version=>version+1);setModal(null);}}/>}
+        {modal === 'update' && <>
+          <p>当前版本 v{version}</p>
+          <p role="status">{updateBusy === 'check' ? '正在检查更新…' :
+            updateBusy === 'download' ? '正在下载并校验更新…' :
+            appUpdate?.state === 'available' ? '发现 v'+appUpdate.version+' · '+Math.ceil(appUpdate.bytes / 1024)+' KiB' :
+            appUpdate?.state === 'ready' ? 'v'+appUpdate.version+' 已下载。重启前会先保存项目。' :
+            appUpdate?.state === 'manual' ? 'v'+appUpdate.version+' 需要手动升级，请从发布页下载对应版本。' :
+            appUpdate?.state === 'current' ? '已是当前发布版本。' :
+            appUpdate?.state === 'no-feed' ? '发布页暂未提供应用内更新。' : '可手动检查最新版本。'}</p>
+          {updateMessage && <p className={updateMessage.error ? 'error' : undefined} role={updateMessage.error ? 'alert' : 'status'}>{updateMessage.error || updateMessage.message}</p>}
+          {appUpdate?.state === 'ready' && locked && <small>请等当前生成任务或文件操作完成后再重启。</small>}
+          <div className="actions">
+            {appUpdate?.state === 'ready' ?
+              <button className="primary" disabled={locked || !!updateBusy} onClick={()=>void updateAction('install')}>保存并重启更新</button> :
+              <button disabled={!!updateBusy} onClick={()=>void updateAction('check')}>检查更新</button>}
+            {appUpdate?.state === 'available' &&
+              <button className="primary" disabled={!!updateBusy} onClick={()=>void updateAction('download')}>下载更新</button>}
+          </div>
+        </>}
         {modal === 'finish' && <button className="primary" disabled={locked} onClick={()=>void run(async()=>{
           await request('close',{finished:true});await refresh();setRepairTarget(undefined);setEpisode('');setView('generate');setModal(null);
         })}>确认完成并关闭</button>}
@@ -537,6 +665,8 @@ function Workbench() {
           onChangeTool={tool=>{if(tool === 'settings') showDialog('settings'); else setActiveTool({...activeTool,tool});}}/>}
         {modal === 'rematch' && <div className="actions"><Dialog.Close asChild><button disabled={busy}>取消</button></Dialog.Close>
           <button className="primary" disabled={locked} onClick={() => void run(() => start(true))}>归档并重新匹配</button></div>}
+        {modal === 'flow' && p && <BatchManuscript key={p.project_id} project={p} {...{order,language,generated,locked,run,mutate,launch,retry}}/>}
+        {modal === 'batch-ai' && p && <BatchManuscript key={p.project_id} project={p} {...{order,language,generated,locked,run,mutate}}/>}
         {modal === 'manuscript-ai' && <div className="actions">
           <button disabled={locked || !source?.length} onClick={() => void run(async () => {
             await saveDraft();
@@ -581,7 +711,8 @@ function Workbench() {
         </div>}
         {modal === 'match-settings' && <form className="tool-panel" onSubmit={event=>{
           event.preventDefault();
-          const settings=Object.fromEntries(new FormData(event.currentTarget));
+          const form = new FormData(event.currentTarget);
+          const settings = {...Object.fromEntries(form),quiet_onset:form.has('quiet_onset')};
           void run(async()=>{await mutate('generation-settings',{settings});setModal(null);});
         }}>
           <label>英文每行字符上限<input name="max_line_chars_en" type="number" required min={8} max={80}
@@ -590,7 +721,9 @@ function Workbench() {
             defaultValue={p?.generation?.settings?.max_line_chars_zh ?? 18}/></label>
           <label>每条最长秒数<input name="max_cue_seconds" type="number" required min={1} max={12} step="any"
             defaultValue={p?.generation?.settings?.max_cue_seconds ?? 6}/></label>
-          <button className="primary" type="submit" disabled={locked}>保存断句设置</button>
+          <label className="check-label"><input name="quiet_onset" type="checkbox"
+            defaultChecked={p?.generation?.settings?.quiet_onset ?? true}/>轻声起音入点提前优化</label>
+          <button className="primary" type="submit" disabled={locked}>保存匹配与断句设置</button>
         </form>}
         {modal === 'batch' && <>
           <section className="batch-summary">

@@ -1,3 +1,4 @@
+import { bindings } from './Bindings';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { MutableRefObject, ReactElement } from 'react';
 import { createPortal } from 'react-dom';
@@ -7,7 +8,7 @@ import type { Episode } from './api';
 import { ReviewContextMenu } from './ReviewContextMenu';
 
 export type Boundary = 'start' | 'end';
-export type Playback = {toggle: () => void; pause: () => void; time: () => number; audition: (start:number,end:number) => void};
+export type Playback = {toggle: () => void; pause: () => void; time: () => number; seekTo: (ms:number) => void; audition: (start:number,end:number) => void};
 export type Range = {id: string; episode: string; start: number; end: number};
 export type NeighborRange = Range & {label: string; saved: boolean; clickable: boolean};
 type Clip = Range & {text: string; kind: 'cue' | 'issue'};
@@ -30,7 +31,8 @@ export function parseTime(raw: string) {
 }
 
 export function ReviewWave({project, episode, target, playback, apply, boundaryDisabled, preview, videoHost, captions, draftCaption,
-  onBoundaryPreview, neighbors, openNeighbor, previousEnd, nextStart, clips, openClip, wrapClip, addGap}: {
+  onBoundaryPreview, neighbors, openNeighbor, previousEnd, nextStart, clips, openClip, wrapClip, addGap,
+  continuous, episodeId, onCursor, extraControls, onUserPause, resumeMs}: {
   project: string; episode?: Episode; target?: Range; playback: MutableRefObject<Playback | null>;
   apply?: (which: Boundary, ms: number) => void; boundaryDisabled: boolean; preview?: number; videoHost: HTMLDivElement | null;
   captions: (Range & {text:string})[]; draftCaption?: string;
@@ -39,26 +41,36 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
   clips: Clip[]; openClip: (item: Clip) => void; addGap: (start: number, end: number) => void;
   wrapClip: (id: string, trigger: ReactElement) => ReactElement;
   previousEnd?: number; nextStart?: number;
+  resumeMs?:number; onUserPause?:()=>void; continuous?: boolean; episodeId?: string; onCursor?: (ms:number) => void; extraControls?: ReactElement;
   onBoundaryPreview: (value: {id:string; which:Boundary; ms:number} | null) => void;
 }) {
   const media = useRef<HTMLMediaElement | null>(null);
-  const attachMedia = useCallback((value: HTMLMediaElement | null) => { media.current = value; }, []);
+  const attachMedia = useCallback((value: HTMLMediaElement | null) => {
+    if (media.current !== value) {
+      media.current?.pause();
+      media.current = value;
+    }
+  }, []);
   const overlay = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
   const playhead = useRef<HTMLSpanElement>(null);
+  const scrubTime = useRef<HTMLSpanElement>(null);
   const readout = useRef<HTMLSpanElement>(null);
+  const seekSlider = useRef<HTMLDivElement>(null);
   const cursor = useRef(target?.start ?? 0);
   const gapMenuPoint = useRef<number>(undefined);
   const manualSeek = useRef(false);
   const lastPreview = useRef<number | undefined>(undefined);
-  const plan = useRef<{context:boolean; repeat:boolean; end?:number} | null>(null);
+  const plan = useRef<{repeat:boolean; end?:number} | null>(null);
+  const scrub = useRef<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [rate, setRate] = useState(1);
   const [viewport, setViewport] = useState<{id:string; from:number; to:number}>();
   const [metadata, setMetadata] = useState<{key:string; duration:number}>();
   const [wave, setWave] = useState<{key:string; data?:Peaks; failed?:boolean}>();
+  const waveCache = useRef(new Map<string, NonNullable<typeof wave>>());
   const [mediaError, setMediaError] = useState<{key:string; message:string}>();
   const [drag, setDrag] = useState<BoundaryDrag>();
   const dragRef = useRef<typeof drag>(undefined);
@@ -67,18 +79,21 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
   });
   const magnetTouched = useRef(false);
   const [lastGuide, setLastGuide] = useState<{id:string; ms:number}>();
-  const ep = target?.episode ?? '';
+  const ep = episodeId ?? target?.episode ?? '';
   const video = Boolean(videoHost);
   const waveVersion = episode?.audio || episode?.media || '';
   const version = video ? (episode?.media ?? '') : waveVersion;
   const waveKey = JSON.stringify([project, ep, waveVersion]);
   const mediaKey = JSON.stringify([project, ep, version, video]);
   const mediaUrl = ep && version ? mediaSource(project, ep, version, video) : undefined;
-  const duration = episode?.duration_ms || (metadata?.key === mediaKey ? metadata.duration : undefined);
+  const duration = (metadata?.key === mediaKey ? metadata.duration : undefined) || episode?.duration_ms;
   const activeDrag = drag?.id === target?.id ? drag : undefined;
-  const windowRange = viewport?.id === target?.id ? viewport : undefined;
-  const from = activeDrag?.from ?? windowRange?.from ?? Math.max(0, (target?.start ?? 0) - 3000);
-  const to = activeDrag?.to ?? windowRange?.to ?? Math.max(from + 1, Math.min(duration ?? Infinity, (target?.end ?? from + 1) + 3000));
+  const viewportId = continuous ? mediaKey : target?.id;
+  const windowRange = viewport?.id === viewportId ? viewport : undefined;
+  const from = activeDrag?.from ?? windowRange?.from ?? (continuous ? 0 : Math.max(0, (target?.start ?? 0) - 3000));
+  const to = activeDrag?.to ?? windowRange?.to ?? (continuous
+    ? Math.max(1,duration ?? clips.reduce((end,item)=>Math.max(end,item.end),0))
+    : Math.max(from + 1, Math.min(duration ?? Infinity, (target?.end ?? from + 1) + 3000)));
   const width = to - from;
   const percent = (ms: number) => (ms - from) / width * 100;
   const range = target && activeDrag ? {...target, [activeDrag.which]:activeDrag.ms} : target;
@@ -97,8 +112,13 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     }
     coveredUntil = Math.max(coveredUntil ?? 0,clip.end);
   }
-  const visibleClips = sorted.filter(item => item.start < to && item.end > from);
-  const hasStack = visibleClips.some((item,index) => index > 0 && visibleClips.slice(0,index).some(previous => previous.end > item.start));
+  const visibleClips = sorted.filter(item => (item.kind === 'cue' || item.id === target?.id) && item.start < to && item.end > from);
+  let previousClipEnd = 0;
+  const hasStack = visibleClips.some(item => {
+    const overlaps = item.start < previousClipEnd;
+    previousClipEnd = Math.max(previousClipEnd,item.end);
+    return overlaps;
+  });
   const laneEnds: number[] = [];
   const ticks = Array.from({length:5},(_,index) => Math.round(from + index * width / 4));
   function bar(start: number, end: number) {
@@ -107,33 +127,46 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
   }
   useEffect(() => {
     const area = timeline.current;
-    if (!target || !area) return;
-    const {id,end:targetEnd} = target;
+    if (!viewportId || !area) return;
+    const id = viewportId;
     function wheel(event: WheelEvent) {
-      if (dragRef.current || (!event.ctrlKey && !event.shiftKey && !event.deltaX)) return;
+      const keys=bindings();
+      const mods=[event.ctrlKey && 'Ctrl',event.altKey && 'Alt',event.shiftKey && 'Shift'].filter(Boolean);
+      const zoom=mods[0]===keys.zoom;
+      if (dragRef.current || scrub.current !== null || mods.length>1 || event.metaKey ||
+          document.querySelector('[role="dialog"],[role="menu"]') ||
+          document.activeElement?.closest('textarea,input,select,[contenteditable=true]') ||
+          (!zoom && mods[0]!==keys.pan && (mods.length || !event.deltaX))) return;
       event.preventDefault();
       const delta = (event.deltaX || event.deltaY) * (event.deltaMode === 1 ? 16 : 1);
-      const limit = duration ?? Math.max(to,targetEnd+3000);
-      const scale = event.ctrlKey ? Math.exp(delta * .003) : 1;
+      const limit = duration ?? to;
+      const scale = zoom ? Math.exp(delta * .003) : 1;
       const span = Math.min(limit,Math.max(600,width * scale));
       const rect = timeline.current?.getBoundingClientRect();
       if (!rect) return;
       const anchor = Math.max(0,Math.min(1,(event.clientX-rect.left)/Math.max(1,rect.width)));
-      const offset = event.ctrlKey ? (width-span)*anchor : delta * width / Math.max(1,rect.width);
+      const offset = zoom ? (width-span)*anchor : delta * width / Math.max(1,rect.width);
       const left = Math.round(Math.max(0,Math.min(limit-span,from+offset)));
       setViewport({id,from:left,to:Math.round(left+span)});
     }
     area.addEventListener('wheel',wheel,{passive:false});
     return () => area.removeEventListener('wheel',wheel);
-  },[target?.id,target?.end,from,to,width,duration]);
-  const waveform = wave?.key === waveKey ? wave : undefined;
+  },[viewportId,from,to,width,duration]);
+  const waveform = wave?.key === waveKey ? wave : waveCache.current.get(waveKey);
 
   useEffect(() => {
-    if (!ep || !waveVersion) return;
+    if (!ep || !waveVersion || waveCache.current.has(waveKey)) return;
     const controller = new AbortController();
     const query = new URLSearchParams({project, episode:ep});
     request<Peaks>('waveform?' + query, undefined, controller.signal)
-      .then(data => { if (!controller.signal.aborted) setWave({key:waveKey,data}); })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        const cache = waveCache.current;
+        const loaded = {key:waveKey,data};
+        cache.set(waveKey,loaded);
+        if (cache.size > 4) cache.delete(cache.keys().next().value!);
+        setWave(loaded);
+      })
       .catch(() => { if (!controller.signal.aborted) setWave({key:waveKey,failed:true}); });
     return () => controller.abort();
   }, [project, ep, waveVersion, waveKey]);
@@ -171,8 +204,11 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     if (playhead.current) {
       playhead.current.style.left = pos + '%';
       playhead.current.hidden = pos < 0 || pos > 100;
+      playhead.current.dataset.edge = pos < 8 ? 'left' : pos > 92 ? 'right' : '';
     }
+    if (scrubTime.current) scrubTime.current.textContent = timecode(ms);
     if (readout.current) readout.current.textContent = timecode(ms);
+    seekSlider.current?.setAttribute('aria-valuenow',String(Math.max(from,Math.min(to,ms))));
     if (overlay.current) {
       const current = target && ms >= target.start && ms < target.end && draftCaption !== undefined
         ? draftCaption : captions.find(cue => !(cue.id === target?.id && draftCaption !== undefined) && cue.start <= ms && ms < cue.end)?.text ?? '';
@@ -181,32 +217,49 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     }
   }
   function seek(ms: number, manual = false) {
-    cursor.current = Math.round(ms);
+    cursor.current = Math.round(Math.max(0,Math.min(duration ?? Infinity,ms)));
     manualSeek.current = manual;
     const audio = media.current;
-    if (audio && audio.readyState) audio.currentTime = Math.max(0, Math.min(audio.duration || Infinity, ms / 1000));
+    if (audio && audio.readyState) audio.currentTime = cursor.current / 1000;
     position(cursor.current);
+    onCursor?.(cursor.current);
   }
   function pause() { plan.current = null; media.current?.pause(); }
-  function play(once = false) {
+  function reveal(ms: number) {
+    if (!continuous || !viewportId || !windowRange || !duration) return;
+    const left = Math.max(0,Math.min(duration-width,Math.round(ms-width*.2)));
+    if (left !== from) setViewport({id:viewportId,from:left,to:left+width});
+  }
+  function seekTo(ms: number) {
+    seek(ms,true);
+    if (cursor.current < from || cursor.current > to) reveal(cursor.current);
+  }
+  function play(once = false, interval?: {start:number; end:number}) {
     const audio = media.current;
-    if (!audio || !target || !mediaUrl) return;
-    if (once || (!manualSeek.current && (cursor.current < target.start || cursor.current >= target.end))) seek(target.start);
-    plan.current = {context: manualSeek.current && cursor.current >= target.end, repeat: !once && loop && !manualSeek.current};
+    if (!audio || !mediaUrl || (!target && !continuous)) return;
+    if (interval) seek(interval.start,true);
+    else if (continuous && audio.ended) seek(0);
+    else if (target && !continuous && (once || (!manualSeek.current && (cursor.current < target.start || cursor.current >= target.end)))) seek(target.start);
+    plan.current = interval ? {end:interval.end,repeat:false} :
+      !continuous && target && cursor.current >= target.start && cursor.current < target.end
+        ? {repeat:!once && loop && !manualSeek.current} : null;
     void audio.play().catch(error => {
       if (audio === media.current && error.name !== 'AbortError') {
-        setMediaError({key:mediaKey,message:video ? '原视频无法播放，可切回音频试听。' : '无法开始试听，请检查媒体路径后重试。'});
+        setMediaError({key:mediaKey,message:video ? '原视频无法播放，请检查视频路径和编码。' : '无法开始试听，请检查媒体路径后重试。'});
       }
     });
   }
-  function toggle() { if (media.current?.paused) play(); else pause(); }
+  function toggle() { if (media.current?.paused) play(); else {pause();onUserPause?.();} }
   function audition(start: number, end: number) {
-    if (!media.current || !target || start >= end) return;
-    seek(start,true);
-    play();
-    if (plan.current) plan.current = {context:false,repeat:false,end};
+    if (start < end) play(true,{start,end});
   }
   useLayoutEffect(() => {
+    if (!continuous) return;
+    pause();
+    seek(resumeMs ?? 0);
+  },[continuous,mediaKey]);
+  useLayoutEffect(() => {
+    if (continuous) return;
     pause();
     if (dragRef.current) { setDrag(undefined); dragRef.current = undefined; onBoundaryPreview(null); }
     seek(target?.start ?? 0);
@@ -215,10 +268,13 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
       setLoop(false);
       play(true);
     }
-  }, [project, ep, target?.id, preview]);
-  useLayoutEffect(() => { position(cursor.current); }, [mediaKey, captions, draftCaption, target?.start, target?.end, from, to]);
+  }, [continuous,project, ep, target?.id, preview]);
   useLayoutEffect(() => {
-    playback.current = {toggle,pause,time:() => cursor.current,audition};
+    position(cursor.current);
+    onCursor?.(cursor.current);
+  }, [mediaKey, captions, draftCaption, target?.start, target?.end, from, to]);
+  useLayoutEffect(() => {
+    playback.current = {toggle,pause,time:() => cursor.current,audition,seekTo};
     return () => { playback.current = null; };
   });
   useLayoutEffect(() => { if (media.current) media.current.playbackRate = rate; }, [mediaKey, rate]);
@@ -233,20 +289,22 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [playing, mediaKey, target?.id, target?.start, target?.end, loop, from, to, captions, draftCaption]);
+  });
 
   function track(audio: HTMLMediaElement) {
-    if (audio !== media.current || audio.seeking) return;
+    if (audio !== media.current || audio.seeking || scrub.current !== null) return;
     const ms = Math.round(audio.currentTime * 1000);
     const active = plan.current;
-    if (target && active && !audio.paused && ms >= (active.end ?? (active.context ? to : target.end))) {
-      const stop = active.end ?? (active.context ? to : target.end);
-      if (active.repeat && loop) seek(target.start);
+    const stop = active && (active.end ?? target?.end);
+    if (stop != null && !audio.paused && ms >= stop) {
+      if (active?.repeat && loop && target) seek(target.start);
       else { pause(); seek(stop); }
       return;
     }
     cursor.current = ms;
     position(ms);
+    onCursor?.(ms);
+    if (!audio.paused && !dragRef.current && (ms < from || (ms >= to - width * .08 && to < (duration ?? to)))) reveal(ms);
   }
 
   useLayoutEffect(() => {
@@ -310,6 +368,32 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     const rect = canvas.current?.getBoundingClientRect();
     return rect?.width ? Math.round(from + Math.max(0,Math.min(1,(clientX-rect.left)/rect.width))*width) : from;
   }
+  const scrubEvents = {
+    onPointerDown(event: React.PointerEvent<HTMLElement>) {
+      if (event.button !== 0 || !mediaUrl || dragRef.current || scrub.current !== null) return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      seekSlider.current?.focus({preventScroll:true});
+      scrub.current = event.pointerId;
+      if (timeline.current) timeline.current.dataset.scrubbing = 'true';
+      pause();onUserPause?.();
+      seek(point(event.clientX),true);
+    },
+    onPointerMove(event: React.PointerEvent<HTMLElement>) {
+      if (scrub.current === event.pointerId) seek(point(event.clientX),true);
+    },
+    onPointerUp(event: React.PointerEvent<HTMLElement>) {
+      if (scrub.current !== event.pointerId) return;
+      seek(point(event.clientX),true);
+      scrub.current = null;
+      if (timeline.current) delete timeline.current.dataset.scrubbing;
+    },
+    onLostPointerCapture(event: React.PointerEvent<HTMLElement>) {
+      if (scrub.current !== event.pointerId) return;
+      scrub.current = null;
+      if (timeline.current) delete timeline.current.dataset.scrubbing;
+    },
+  };
   function createGapDraft(gap: {start:number;end:number}, at: number) {
     if (boundaryDisabled) return;
     const short = gap.end-gap.start <= 3000;
@@ -344,7 +428,7 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
       if (event.currentTarget !== media.current) return;
       setPlaying(!event.currentTarget.paused);
       if (Number.isFinite(event.currentTarget.duration)) setMetadata({key:mediaKey,duration:event.currentTarget.duration * 1000});
-      seek(cursor.current,manualSeek.current);
+      seek(continuous && cursor.current >= event.currentTarget.duration*1000 ? 0 : cursor.current,manualSeek.current);
     },
     onTimeUpdate:(event: React.SyntheticEvent<HTMLMediaElement>) => track(event.currentTarget),
     onEnded:(event: React.SyntheticEvent<HTMLMediaElement>) => {
@@ -353,8 +437,8 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
     },
     onError:(event: React.SyntheticEvent<HTMLMediaElement>) => {
       if (event.currentTarget !== media.current) return;
-      setPlaying(false);
-      if (mediaUrl) setMediaError({key:mediaKey,message:video ? '原视频无法播放，可切回音频试听。' : '媒体无法播放，请检查素材路径。'});
+      setPlaying(false);onUserPause?.();
+      if (mediaUrl) setMediaError({key:mediaKey,message:video ? '原视频无法播放，请检查视频路径和编码。' : '媒体无法播放，请检查素材路径。'});
     },
   };
   return <section className="review-wave" aria-label="试听与波形">
@@ -364,13 +448,13 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
       {mediaError?.key === mediaKey && <p className="review-video-error">{mediaError.message}</p>}
     </div>, videoHost) : <audio key={mediaKey} {...mediaProps}/>}
     <div className="wave-header">
-      <div className="actions wave-heading"><AudioLines size={18}/><h2>试听波形</h2><span>{target ? '第 ' + ep + ' 集 · ' + timecode(range!.start) + ' → ' + timecode(range!.end) : '请选择字幕或未匹配片段'}</span></div>
+      <div className="actions wave-heading"><AudioLines size={18}/><h2>{continuous ? '整集时间轴' : '试听波形'}</h2><span>{continuous && ep ? '第 ' + ep + ' 集' : target ? '第 ' + ep + ' 集 · ' + timecode(range!.start) + ' → ' + timecode(range!.end) : '请选择字幕或未匹配片段'}</span></div>
       <div className="actions wave-transport"><button className="primary" disabled={!mediaUrl} aria-label={playing ? '暂停试听' : '播放试听'}
         title={playing ? '暂停试听' : '播放试听'} onClick={toggle}>{playing ? <Pause size={16}/> : <Play size={16}/>}</button>
-        <button aria-label="循环播放" aria-pressed={loop} title={loop ? '关闭循环播放' : '开启循环播放'} onClick={() => {
-          if (plan.current) plan.current.repeat = !loop && !plan.current.context;
+        {!continuous && <button aria-label="循环播放" aria-pressed={loop} title={loop ? '关闭循环播放' : '开启循环播放'} onClick={() => {
+          if (plan.current) plan.current.repeat = !loop && plan.current.end === undefined;
           setLoop(!loop);
-        }}><Repeat2 size={16}/><span>{loop ? '循环开' : '循环关'}</span></button>
+        }}><Repeat2 size={16}/><span>{loop ? '循环开' : '循环关'}</span></button>}
         <button type="button" aria-label="磁吸" aria-pressed={magnet} title="拖动时按住 Alt 临时关闭磁吸" onClick={() => {
           const value = !magnet;
           magnetTouched.current = true;
@@ -385,21 +469,15 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
       <span className="review-mono wave-clock" ref={readout}>{timecode(cursor.current)}</span>
     </div>
       <div className="wave-timeline" ref={timeline}>
-        <div className="wave-ruler" aria-label="时间刻度">{target && ticks.map((tick,index) =>
+        <div className="wave-ruler" aria-label="时间刻度" {...scrubEvents}>{ep && ticks.map((tick,index) =>
           <span key={index} style={{left:(index*25)+'%'}}>{timecode(tick)}</span>)}</div>
       <div className="wave-track">
         <canvas ref={canvas} aria-hidden="true"/>
-        <div className="wave-seek" tabIndex={target ? 0 : -1} role="slider" aria-label="波形播放位置" aria-valuemin={from} aria-valuemax={to} aria-valuenow={Math.max(from, Math.min(to, cursor.current))}
-          onPointerDown={e => {
-            if (!target) return;
-            const ms = point(e.clientX);
-            e.currentTarget.focus();
-            if (plan.current) plan.current = {context:ms >= target.end, repeat:false};
-            seek(ms,true);
-          }}/>
+        <div className="wave-seek" ref={seekSlider} tabIndex={mediaUrl ? 0 : -1} role="slider" aria-label="波形播放位置" aria-valuemin={from} aria-valuemax={to} aria-valuenow={Math.max(from, Math.min(to, cursor.current))}
+          {...scrubEvents}/>
         {guide !== undefined && percent(guide) >= 0 && percent(guide) <= 100 &&
           <span className="wave-snap-guide" style={{left:percent(guide)+'%'}} aria-hidden="true"/>}
-        {[...visibleNeighbors].sort((a,b) => Number(b.saved)-Number(a.saved)).filter(item=>item.clickable).map(item => {
+        {!continuous && [...visibleNeighbors].sort((a,b) => Number(b.saved)-Number(a.saved)).filter(item=>item.clickable).map(item => {
           const left = Math.max(0,percent(item.start));
           const right = Math.min(100,percent(item.end));
           return <button key={item.id+(item.saved ? '-saved' : '')} type="button" className="wave-neighbor-hit"
@@ -414,7 +492,9 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
           aria-label={which==='start'?'调整波形入点':'调整波形出点'}
           onPointerDown={e => {
             if(e.button!==0)return;
-            e.currentTarget.setPointerCapture(e.pointerId); pause();
+            e.preventDefault();
+            e.currentTarget.focus({preventScroll:true});
+            e.currentTarget.setPointerCapture(e.pointerId); pause();onUserPause?.();
             setLastGuide(undefined);
             const value = {id:target.id,which,ms:range[which],original:range[which],opposite:range[which==='start'?'end':'start'],from,to,
               offset:point(e.clientX)-range[which],cursor:cursor.current};
@@ -463,15 +543,18 @@ export function ReviewWave({project, episode, target, playback, apply, boundaryD
           return start < end && <span key={index} className="track-conflict" style={bar(start,end)}/>;
         })}
       </div>
-      <span ref={playhead} className="wave-playhead" aria-hidden="true"/>
+      <span ref={playhead} className="wave-playhead" aria-hidden="true">
+        <span className="wave-scrub-handle" {...scrubEvents}/>
+        <span className="wave-scrub-time" ref={scrubTime}/>
+      </span>
       </div>
     <div className="wave-bottom">
       <span role="status">{mediaError?.key === mediaKey ? mediaError.message : waveform?.failed ? '波形读取失败，仍可试听。' :
         target && !waveform ? '正在读取波形…' : target && !waveform?.data?.peaks.length ? '尚无缓存波形，可直接试听原媒体。' : ''}
-        {target && (apply ? ' 拖动抓手微调 · Ctrl 加滚轮缩放 · Shift 加滚轮横移' : ' 点击波形定位。')}</span>
+        {target && (apply ? ' 拖动抓手微调 · '+bindings().zoom+' 加滚轮缩放 · '+bindings().pan+' 加滚轮横移' : ' 点击波形定位。')}</span>
       <div className="actions">{windowRange && <button onClick={()=>setViewport(undefined)}>重置视窗</button>}
         <button disabled={!apply || boundaryDisabled} onClick={() => apply?.('start',cursor.current)}>当前位置设入点</button>
-        <button disabled={!apply || boundaryDisabled} onClick={() => apply?.('end',cursor.current)}>当前位置设出点</button></div>
+        <button disabled={!apply || boundaryDisabled} onClick={() => apply?.('end',cursor.current)}>当前位置设出点</button>{extraControls}</div>
     </div>
   </section>;
 }
